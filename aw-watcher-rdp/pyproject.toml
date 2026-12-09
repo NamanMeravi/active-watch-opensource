@@ -1,0 +1,22 @@
+[tool.poetry]
+name = "aw-watcher-rdp"
+version = "0.1.0"
+description = "Detects remote control of a Windows PC (RDP and remote-support tools) for ActivityWatch"
+license = "MPL-2.0"
+packages = [{ include = "aw_watcher_rdp" }]
+
+[tool.poetry.scripts]
+aw-watcher-rdp = "aw_watcher_rdp:main"
+
+[tool.poetry.dependencies]
+python = "^3.8"
+aw-client = "^0.5.14"
+psutil = "^6.1"
+aw-agent = { path = "../aw-agent", develop = true }
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^8.3"
+
+[build-system]
+requires = ["poetry-core>=1.0.0"]
+build-backend = "poetry.core.masonry.api"

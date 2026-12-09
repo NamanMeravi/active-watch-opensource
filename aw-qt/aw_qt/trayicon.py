@@ -1,0 +1,621 @@
+import json
+import logging
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import webbrowser
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Union
+
+import aw_core
+from PyQt6 import QtCore
+from PyQt6.QtGui import QAction, QIcon
+from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
+from PyQt6.QtWidgets import (
+    QApplication,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QSystemTrayIcon,
+    QWidget,
+)
+
+from . import autostart
+from .config import persist_module_autostart
+from .manager import (
+    NOTIFY_MODULE,
+    SUPPORTER_SETTINGS_KEY,
+    Manager,
+    Module,
+    read_notify_enabled,
+    write_notify_enabled,
+)
+from .profile import DEFAULT_PROFILE, TESTING_PROFILE
+
+logger = logging.getLogger(__name__)
+
+
+def get_env() -> Dict[str, str]:
+    """
+    Necessary for xdg-open to work properly when PyInstaller overrides LD_LIBRARY_PATH
+
+    https://github.com/ActivityWatch/activitywatch/issues/208#issuecomment-417346407
+    """
+    env = dict(os.environ)  # make a copy of the environment
+    if env.get("APPIMAGE"):
+        # Inside an AppImage, PyInstaller's "original" library path belongs
+        # to the AppImage, not the host. Its Qt plugins likewise cannot be
+        # used by a system browser or file manager (ActivityWatch/activitywatch#1528).
+        for key in (
+            "LD_LIBRARY_PATH",
+            "LD_LIBRARY_PATH_ORIG",
+            "QT_PLUGIN_PATH",
+            "QT_QPA_PLATFORM_PLUGIN_PATH",
+        ):
+            env.pop(key, None)
+        return env
+    lp_key = "LD_LIBRARY_PATH"  # for GNU/Linux and *BSD.
+    lp_orig = env.get(lp_key + "_ORIG")
+    if lp_orig is not None:
+        env[lp_key] = lp_orig  # restore the original, unmodified value
+    else:
+        # This happens when LD_LIBRARY_PATH was not set.
+        # Remove the env var as a last resort:
+        env.pop(lp_key, None)
+    return env
+
+
+def open_url(url: str) -> None:
+    if sys.platform == "linux":
+        env = get_env()
+        subprocess.Popen(["xdg-open", url], env=env)
+    else:
+        webbrowser.open(url)
+
+
+def open_webui(root_url: str) -> None:
+    print("Opening dashboard")
+    open_url(root_url)
+
+
+def open_apibrowser(root_url: str) -> None:
+    print("Opening api browser")
+    open_url(root_url + "/api")
+
+
+# Attributed so the click is counted as `qt-tray` on activitywatch.net/go/
+SUPPORT_URL = "https://activitywatch.net/go/?src=qt-tray"
+
+
+def open_support() -> None:
+    print("Opening support page")
+    open_url(SUPPORT_URL)
+
+
+def open_dir(d: Union[str, Path]) -> None:
+    """From: http://stackoverflow.com/a/1795849/965332"""
+    d = str(d)
+    if sys.platform == "win32":
+        os.startfile(d)
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", d])
+    else:
+        # xdg-open can stay alive as long as the file manager. Poll without
+        # blocking Qt, and use a file so a full stderr pipe cannot stall it.
+        try:
+            stderr = tempfile.TemporaryFile()
+        except OSError as exc:
+            _show_open_dir_error(d, str(exc))
+            return
+        try:
+            process = subprocess.Popen(["xdg-open", d], env=get_env(), stderr=stderr)
+        except OSError as exc:
+            stderr.close()
+            _show_open_dir_error(d, str(exc))
+            return
+
+        timer = QtCore.QTimer(QApplication.instance())
+
+        def check_finished() -> None:
+            returncode = process.poll()
+            if returncode is None:
+                return
+            timer.stop()
+            timer.deleteLater()
+            if returncode == 0:
+                stderr.close()
+                return
+            try:
+                size = stderr.seek(0, os.SEEK_END)
+                stderr.seek(max(0, size - 8192))
+                details = stderr.read(8192).decode("utf-8", errors="replace").strip()
+                if size > 8192:
+                    details = "[Earlier diagnostics truncated]\n" + details
+            except OSError as exc:
+                details = f"Could not read opener diagnostics: {exc}"
+            finally:
+                stderr.close()
+            _show_open_dir_error(d, f"xdg-open exited with status {returncode}.\n{details}")
+
+        timer.timeout.connect(check_finished)
+        timer.start(100)
+
+
+def _show_open_dir_error(path: str, details: str) -> None:
+    logger.warning("Could not open folder %s: %s", path, details)
+    box = QMessageBox()
+    box.setIcon(QMessageBox.Icon.Warning)
+    box.setWindowTitle("Could not open folder")
+    box.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+    box.setText("Open this folder manually in your file manager:")
+    box.setInformativeText(path)
+    box.setDetailedText(details)
+    box.setStandardButtons(QMessageBox.StandardButton.Close)
+    copy_button = box.addButton("Copy path", QMessageBox.ButtonRole.ActionRole)
+    copy_button.clicked.connect(lambda: QApplication.clipboard().setText(path))
+    box.exec()
+
+
+class TrayIcon(QSystemTrayIcon):
+    MAX_AUTO_RESTARTS = 3
+    RESTART_WINDOW_SECONDS = 600  # 10 minutes
+
+    def __init__(
+        self,
+        manager: Manager,
+        icon: QIcon,
+        parent: Optional[QWidget] = None,
+        testing: bool = False,
+        port: Optional[int] = None,
+        profile: str = DEFAULT_PROFILE,
+        persist_toggles: bool = True,
+    ) -> None:
+        QSystemTrayIcon.__init__(self, icon, parent)
+        self._parent = parent  # QSystemTrayIcon also tries to save parent info but it screws up the type info
+        self.setToolTip(
+            "ActivityWatch" + (f" ({profile})" if profile != DEFAULT_PROFILE else "")
+        )
+
+        self.manager = manager
+        self.testing = testing
+        self.profile = profile
+        # Whether a module start/stop from the menu is saved to
+        # autostart_modules (off when --autostart-modules overrides the config).
+        self.persist_toggles = persist_toggles
+        self._restart_timestamps: Dict[str, List[float]] = {}
+        self._autostart_action: Optional[QAction] = None
+        self._notify_action: Optional[QAction] = None
+        self._support_action: Optional[QAction] = None
+        self._support_network = QNetworkAccessManager(self)
+        self._support_reply: Optional[QNetworkReply] = None
+
+        if port is None:
+            port = 5666 if testing else 5600
+        self.port = port
+        self.root_url = f"http://localhost:{port}"
+        self.activated.connect(self.on_activated)
+
+        self._build_rootmenu()
+
+    def _recent_restart_count(self, module_name: str) -> int:
+        """Count restarts within the sliding time window."""
+        now = time.monotonic()
+        timestamps = self._restart_timestamps.get(module_name, [])
+        cutoff = now - self.RESTART_WINDOW_SECONDS
+        return sum(1 for t in timestamps if t > cutoff)
+
+    def _record_restart(self, module_name: str) -> None:
+        """Record a restart timestamp and prune old entries."""
+        now = time.monotonic()
+        cutoff = now - self.RESTART_WINDOW_SECONDS
+        timestamps = self._restart_timestamps.get(module_name, [])
+        # Prune old timestamps and add current
+        self._restart_timestamps[module_name] = [
+            t for t in timestamps if t > cutoff
+        ] + [now]
+
+    def _refresh_autostart_action(self) -> None:
+        """Sync the menu item with the actual OS-level autostart state."""
+        if self._autostart_action is not None:
+            self._autostart_action.setChecked(autostart.is_enabled())
+
+    def _refresh_notify_action(self) -> None:
+        """Sync the menu item with the shared `aw-notify.enabled` setting."""
+        if self._notify_action is not None:
+            self._notify_action.setChecked(read_notify_enabled(self.port, timeout=0.5))
+
+    def _refresh_support_action(self) -> None:
+        """Refresh asynchronously, leaving the last visibility in place meanwhile."""
+        if self._support_action is None or self._support_reply is not None:
+            return
+        request = QNetworkRequest(
+            QtCore.QUrl(f"{self.root_url}/api/0/settings/{SUPPORTER_SETTINGS_KEY}")
+        )
+        request.setTransferTimeout(500)
+        reply = self._support_network.get(request)
+        if reply is None:
+            self._support_action.setVisible(True)
+            return
+        self._support_reply = reply
+        # A total deadline also bounds a server that slowly trickles bytes.
+        deadline = QtCore.QTimer(reply)
+        deadline.setSingleShot(True)
+        deadline.timeout.connect(reply.abort)
+        deadline.start(500)
+
+        def finished() -> None:
+            deadline.stop()
+            supporter = False
+            if reply.error() == QNetworkReply.NetworkError.NoError:
+                try:
+                    supporter = json.loads(reply.readAll().data()) is True
+                except (ValueError, UnicodeDecodeError):
+                    # Invalid settings fail open, just like an unavailable server.
+                    pass
+            if self._support_action is not None:
+                self._support_action.setVisible(not supporter)
+            self._support_reply = None
+            reply.deleteLater()
+
+        reply.finished.connect(finished)
+
+    def _on_notify_toggled(self) -> None:
+        """Persist the opt-in flag, then start/stop aw-notify right away."""
+        if self._notify_action is None:
+            return
+        checked = self._notify_action.isChecked()
+        # Hold _notify_lock so the autostart background thread cannot start a
+        # second aw-notify instance between this write and the start/stop call.
+        with self.manager._notify_lock:
+            if write_notify_enabled(self.port, checked):
+                if checked:
+                    self.manager._start_notify_locked()
+                else:
+                    self.manager.stop_notify()
+            else:
+                logger.error("Failed to save the aw-notify setting, is the server running?")
+                box = QMessageBox(self._parent)
+                box.setIcon(QMessageBox.Icon.Warning)
+                box.setText("Could not save the notifications setting. Is aw-server running?")
+                box.show()
+        # Always reflect the real state, the toggle may have failed
+        self._refresh_notify_action()
+
+    def _on_autostart_toggled(self) -> None:
+        """Enable/disable starting ActivityWatch at login."""
+        if self._autostart_action is None:
+            return
+        # The action is checkable, so it already holds the state the user asked for
+        checked = self._autostart_action.isChecked()
+        try:
+            if checked:
+                autostart.enable()
+            else:
+                autostart.disable()
+        except autostart.AutostartError as e:
+            logger.error(f"Failed to change autostart setting: {e}")
+            box = QMessageBox(self._parent)
+            box.setIcon(QMessageBox.Icon.Warning)
+            action = "enable" if checked else "disable"
+            box.setText(f"Could not {action} starting ActivityWatch at login.")
+            box.setDetailedText(str(e))
+            box.show()
+        # Always reflect the real state, the toggle may have failed
+        self._refresh_autostart_action()
+
+    def on_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
+            open_webui(self.root_url)
+
+    def _build_rootmenu(self) -> None:
+        menu = QMenu(self._parent)
+
+        if self.profile != DEFAULT_PROFILE:
+            label = (
+                "Running in testing mode"
+                if self.profile == TESTING_PROFILE
+                else f"Running in profile: {self.profile}"
+            )
+            menu.addAction(label)  # .setEnabled(False)
+            menu.addSeparator()
+
+        # openWebUIIcon = QIcon.fromTheme("open")
+        menu.addAction("Open Dashboard", lambda: open_webui(self.root_url))
+        menu.addAction("Open API Browser", lambda: open_apibrowser(self.root_url))
+        self._support_action = menu.addAction("Support ActivityWatch", open_support)
+        self._refresh_support_action()
+        # The flag is set from the web UI's Settings page, so re-read it on open
+        menu.aboutToShow.connect(self._refresh_support_action)
+
+        menu.addSeparator()
+
+        modulesMenu = menu.addMenu("Modules")
+        self._build_modulemenu(modulesMenu)
+
+        menu.addSeparator()
+        menu.addAction(
+            "Open log folder", lambda: open_dir(aw_core.dirs.get_log_dir(None))
+        )
+        menu.addAction(
+            "Open config folder", lambda: open_dir(aw_core.dirs.get_config_dir(None))
+        )
+
+        if NOTIFY_MODULE in [m.name for m in self.manager.modules]:
+            self._notify_action = menu.addAction(
+                "Enable notifications", self._on_notify_toggled
+            )
+            self._notify_action.setCheckable(True)
+            self._notify_action.setChecked(read_notify_enabled(self.port, timeout=0.5))
+            # The flag can also be changed from the web UI, re-read it on open
+            menu.aboutToShow.connect(self._refresh_notify_action)
+
+        if autostart.is_supported():
+            self._autostart_action = menu.addAction(
+                "Start at login", self._on_autostart_toggled
+            )
+            self._autostart_action.setCheckable(True)
+            self._autostart_action.setChecked(autostart.is_enabled())
+            # Autostart can also be changed outside of aw-qt, so re-read the
+            # actual state every time the menu is opened
+            menu.aboutToShow.connect(self._refresh_autostart_action)
+
+        menu.addSeparator()
+
+        exitIcon = QIcon.fromTheme(
+            "application-exit", QIcon("media/application_exit.png")
+        )
+        # This check is an attempted solution to: https://github.com/ActivityWatch/activitywatch/issues/62
+        # Seems to be in agreement with: https://github.com/OtterBrowser/otter-browser/issues/1313
+        #   "it seems that the bug is also triggered when creating a QIcon with an invalid path"
+        if exitIcon.availableSizes():
+            menu.addAction(exitIcon, "Quit ActivityWatch", lambda: exit(self.manager))
+        else:
+            menu.addAction("Quit ActivityWatch", lambda: exit(self.manager))
+
+        self.setContextMenu(menu)
+
+        def show_module_failed_dialog(module: Module) -> None:
+            box = QMessageBox(self._parent)
+            box.setIcon(QMessageBox.Icon.Warning)
+            recent = self._recent_restart_count(module.name)
+            box.setText(
+                f"Module {module.name} quit unexpectedly"
+                + (
+                    f" after {recent} auto-restart attempts"
+                    f" in {self.RESTART_WINDOW_SECONDS // 60} minutes"
+                    if recent >= self.MAX_AUTO_RESTARTS
+                    else ""
+                )
+            )
+            box.setDetailedText(module.read_log(self.testing))
+
+            restart_button = QPushButton("Restart", box)
+
+            def on_manual_restart() -> None:
+                self._restart_timestamps.pop(module.name, None)
+                module.start(self.testing)
+
+            restart_button.clicked.connect(on_manual_restart)
+            box.addButton(restart_button, QMessageBox.ButtonRole.AcceptRole)
+            box.setStandardButtons(QMessageBox.StandardButton.Cancel)
+
+            box.show()
+
+        def rebuild_modules_menu() -> None:
+            for action in modulesMenu.actions():
+                if action.isEnabled():
+                    module: Module = action.data()
+                    alive = module.is_alive()
+                    action.setChecked(alive)
+
+            QtCore.QTimer.singleShot(2000, rebuild_modules_menu)
+
+        QtCore.QTimer.singleShot(2000, rebuild_modules_menu)
+
+        def check_module_status() -> None:
+            unexpected_exits = self.manager.get_unexpected_stops()
+            for module in unexpected_exits:
+                if module.exited_cleanly():
+                    # A clean exit (code 0) is intentional, not a crash — e.g.
+                    # aw-notify exits 0 while notifications are disabled by its
+                    # opt-in gate. Restarting it here would loop every interval.
+                    logger.info(
+                        f"Module {module.name} exited cleanly (exit 0); "
+                        "not auto-restarting"
+                    )
+                    module.clear_exited_process()
+                    # A clean exit ends the crash episode: drop the restart
+                    # history so a later single crash is not mistaken for a
+                    # repeated failure. Mirrors the manual toggle/restart paths.
+                    self._restart_timestamps.pop(module.name, None)
+                    continue
+                recent = self._recent_restart_count(module.name)
+                if recent < self.MAX_AUTO_RESTARTS:
+                    logger.info(
+                        f"Auto-restarting crashed module {module.name} "
+                        f"(attempt {recent + 1}/{self.MAX_AUTO_RESTARTS}"
+                        f" in {self.RESTART_WINDOW_SECONDS // 60}min window)"
+                    )
+                    module.stop()  # Clean up state
+                    module.start(self.testing)
+                    self._record_restart(module.name)
+                    self.showMessage(
+                        "ActivityWatch",
+                        f"Module {module.name} crashed and was auto-restarted",
+                        QSystemTrayIcon.MessageIcon.Warning,
+                        5000,
+                    )
+                else:
+                    logger.warning(
+                        f"Module {module.name} exceeded max auto-restarts "
+                        f"({self.MAX_AUTO_RESTARTS})"
+                    )
+                    show_module_failed_dialog(module)
+                    module.stop()
+
+            QtCore.QTimer.singleShot(5000, check_module_status)
+
+        QtCore.QTimer.singleShot(5000, check_module_status)
+
+    def _on_module_clicked(self, module: Module) -> None:
+        """Start or stop ``module`` from the menu, and keep that choice.
+
+        Only an explicit click lands here. Crash restarts and shutdown go
+        through ``Module.start``/``stop`` directly and never touch the config.
+        """
+        enabled = self.manager.toggle(module)
+        # Reset auto-restart timestamps on manual toggle
+        self._restart_timestamps.pop(module.name, None)
+        if not self.persist_toggles:
+            return
+        if self.manager.resolve(module.name) is not module:
+            # autostart_modules holds names, and a name autostarts the bundled
+            # copy. Saving a click on the system copy would start (or stop)
+            # the other one next time.
+            logger.info(
+                f"Not saving tray toggle of {module.name} ({module.type}): "
+                "autostart would run the bundled copy"
+            )
+            return
+        try:
+            persist_module_autostart(module.name, enabled, self.profile)
+        except Exception:
+            # An exception escaping a Qt slot aborts the app; the module has
+            # already been started/stopped, so just log it.
+            logger.exception(f"Failed to save autostart change for {module.name}")
+
+    def _build_modulemenu(self, moduleMenu: QMenu) -> None:
+        moduleMenu.clear()
+
+        def add_module_menuitem(module: Module) -> None:
+            title = module.name
+
+            def on_toggle(m: Module = module) -> None:
+                self._on_module_clicked(m)
+
+            ac = moduleMenu.addAction(title, on_toggle)
+
+            ac.setData(module)
+            ac.setCheckable(True)
+            ac.setChecked(module.is_alive())
+
+        for location, modules in [
+            ("bundled", self.manager.modules_bundled),
+            ("system", self.manager.modules_system),
+        ]:
+            header = moduleMenu.addAction(location)
+            header.setEnabled(False)
+
+            for module in sorted(modules, key=lambda m: m.name):
+                add_module_menuitem(module)
+
+
+def exit(manager: Manager) -> None:
+    # TODO: Do cleanup actions
+    # TODO: Save state for resume
+    print("Shutdown initiated, stopping all services...")
+    manager.stop_all()
+    # Terminate entire process group, just in case.
+    # os.killpg(0, signal.SIGINT)
+
+    QApplication.quit()
+
+
+def run(
+    manager: Manager,
+    testing: bool = False,
+    port: Optional[int] = None,
+    profile: str = DEFAULT_PROFILE,
+    persist_toggles: bool = True,
+) -> Any:
+    logger.info("Creating trayicon...")
+    # print(QIcon.themeSearchPaths())
+
+    app = QApplication(sys.argv)
+
+    # This is needed for the icons to get picked up with PyInstaller
+    scriptdir = Path(__file__).parent
+
+    # When run from source:
+    #   __file__ is aw_qt/trayicon.py
+    #   scriptdir is ./aw_qt
+    #   logodir is ./media/logo
+    QtCore.QDir.addSearchPath("icons", str(scriptdir.parent / "media/logo/"))
+
+    # When run from .app:
+    #   __file__ is ./Contents/MacOS/aw-qt
+    #   scriptdir is ./Contents/MacOS
+    #   logodir is ./Contents/Resources/aw_qt/media/logo
+    QtCore.QDir.addSearchPath(
+        "icons", str(scriptdir.parent.parent / "Resources/aw_qt/media/logo/")
+    )
+
+    # logger.info(f"search paths: {QtCore.QDir.searchPaths('icons')}")
+
+    # Without this, Ctrl+C will have no effect
+    signal.signal(signal.SIGINT, lambda *args: exit(manager))
+    # Ensure cleanup happens on SIGTERM
+    signal.signal(signal.SIGTERM, lambda *args: exit(manager))
+
+    timer = QtCore.QTimer()
+    timer.start(100)  # You may change this if you wish.
+    timer.timeout.connect(lambda: None)  # Let the interpreter run each 500 ms.
+
+    # root widget
+    widget = QWidget()
+
+    # Wait for system tray to become available (up to 10 s).
+    # On some desktop environments (e.g. KDE Plasma), autostart programs
+    # launch before the panel/system tray is loaded.  Qt docs note that
+    # "if the system tray is currently unavailable but becomes available
+    # later, QSystemTrayIcon will automatically add an entry."
+    # See: https://github.com/ActivityWatch/aw-qt/issues/97
+    if not QSystemTrayIcon.isSystemTrayAvailable():
+        logger.info("System tray not yet available, waiting up to 10 s...")
+        for i in range(10):
+            time.sleep(1)
+            # Process events so Qt can detect tray availability changes
+            app.processEvents()
+            if QSystemTrayIcon.isSystemTrayAvailable():
+                logger.info(f"System tray became available after {i + 1}s")
+                break
+        else:
+            QMessageBox.critical(
+                widget,
+                "Systray",
+                "I couldn't detect any system tray on this system. Either get one or run the ActivityWatch modules from the console.",
+            )
+            sys.exit(1)
+
+    if sys.platform == "darwin":
+        icon = QIcon("icons:black-monochrome-logo.png")
+        # Allow macOS to use filters for changing the icon's color
+        icon.setIsMask(True)
+    else:
+        icon = QIcon("icons:logo.png")
+
+    trayIcon = TrayIcon(
+        manager,
+        icon,
+        widget,
+        testing=testing,
+        port=port,
+        profile=profile,
+        persist_toggles=persist_toggles,
+    )
+    trayIcon.show()
+
+    # Re-apply tooltip after show() to ensure it registers with the
+    # platform's system tray backend.  On Windows 11 the tooltip can
+    # appear empty when it is only set before the icon is visible.
+    # See: https://github.com/ActivityWatch/aw-qt/issues/112
+    trayIcon.setToolTip(trayIcon.toolTip())
+
+    QApplication.setQuitOnLastWindowClosed(False)
+
+    logger.info("Initialized aw-qt and trayicon successfully")
+    # Run the application, blocks until quit
+    return app.exec()

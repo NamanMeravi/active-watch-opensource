@@ -1,0 +1,127 @@
+// Shared styles for the workforce admin pages.
+.workforce-page {
+  .wf-header {
+    align-items: flex-end;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1rem;
+    justify-content: space-between;
+    margin-bottom: 1.25rem;
+  }
+  .wf-eyebrow {
+    color: #2563eb;
+    font-size: 0.75rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    margin-bottom: 0.25rem;
+    text-transform: uppercase;
+  }
+  .wf-title {
+    font-size: 1.6rem;
+    font-weight: 700;
+    margin-bottom: 0.25rem;
+  }
+  .wf-subtitle {
+    color: #64748b;
+    margin-bottom: 0;
+  }
+  .wf-actions {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+  .wf-search {
+    min-width: 16rem;
+  }
+  .wf-card {
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    border-radius: 0.75rem;
+    box-shadow: 0 0.25rem 1rem rgba(15, 23, 42, 0.04);
+    margin-bottom: 1.25rem;
+    overflow: hidden;
+  }
+  .wf-card .card-header {
+    background: transparent;
+    font-weight: 600;
+  }
+  .wf-table td,
+  .wf-table th {
+    padding: 0.6rem 0.75rem;
+    vertical-align: middle;
+  }
+  .wf-table tbody tr {
+    cursor: pointer;
+  }
+  .wf-empty {
+    color: #64748b;
+    padding: 2.5rem;
+    text-align: center;
+  }
+  .wf-tiles {
+    display: grid;
+    gap: 0.75rem;
+    grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+    margin-bottom: 1.25rem;
+  }
+  .wf-tile {
+    background: rgba(148, 163, 184, 0.08);
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    border-left: 4px solid #94a3b8;
+    border-radius: 0.6rem;
+    display: flex;
+    flex-direction: column;
+    padding: 0.8rem 1rem;
+  }
+  .wf-tile-value {
+    font-size: 1.6rem;
+    font-weight: 700;
+    line-height: 1.1;
+  }
+  .wf-tile-label {
+    color: #64748b;
+    font-size: 0.85rem;
+  }
+  .tile-online,
+  .tile-active {
+    border-left-color: #16a34a;
+  }
+  .tile-meeting {
+    border-left-color: #2563eb;
+  }
+  .tile-remote {
+    border-left-color: #dc2626;
+  }
+  .tile-afk {
+    border-left-color: #0891b2;
+  }
+  .wf-bar {
+    background: rgba(148, 163, 184, 0.25);
+    border-radius: 0.25rem;
+    height: 0.5rem;
+    overflow: hidden;
+  }
+  .wf-bar > span {
+    background: #2563eb;
+    display: block;
+    height: 100%;
+  }
+  .wf-timeline {
+    background: rgba(148, 163, 184, 0.16);
+    border-radius: 0.35rem;
+    height: 1.4rem;
+    position: relative;
+  }
+  .wf-timeline > span {
+    border-radius: 0.2rem;
+    height: 100%;
+    position: absolute;
+    top: 0;
+  }
+  .wf-timeline-scale {
+    color: #94a3b8;
+    display: flex;
+    font-size: 0.7rem;
+    justify-content: space-between;
+  }
+}

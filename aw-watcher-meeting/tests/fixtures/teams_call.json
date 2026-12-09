@@ -1,0 +1,21 @@
+{
+ "capture": [
+  {
+   "pid": 22,
+   "apps": [
+    "teams"
+   ]
+  }
+ ],
+ "render": [
+  {
+   "pid": 22,
+   "apps": [
+    "teams"
+   ]
+  }
+ ],
+ "windows": [],
+ "tabs": [],
+ "media": []
+}

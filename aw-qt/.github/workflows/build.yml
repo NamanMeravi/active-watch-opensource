@@ -1,0 +1,83 @@
+name: Build
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+    branches: [ master ]
+
+# One run per workflow and ref. On PRs a new push cancels the superseded run.
+# On master the running build finishes, and queued intermediates collapse to
+# the newest commit, so a burst of merges doesn't queue a full build each.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Test on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-15]
+        python_version: ['3.9']
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: 'recursive'
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python_version }}
+    - name: Install APT dependencies
+      if: runner.os == 'Linux'
+      run: |
+        # xcb libraries needed for PyQt6 on headless Linux
+        sudo apt-get update
+        sudo apt-get install -y \
+          libxcb-cursor0 libxcb-xinerama0 libxcb-icccm4 libxcb-image0 \
+          libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 \
+          libxcb-xfixes0 libxcb-xkb1 libxkbcommon-x11-0 \
+          libfontconfig1 libegl1
+    - name: Install dependencies
+      shell: bash
+      run: |
+        pip install poetry
+        python -m venv venv
+        source venv/bin/activate || source venv/Scripts/activate
+        poetry install
+    - name: Build
+      shell: bash
+      run: |
+        source venv/bin/activate || source venv/Scripts/activate
+        make build
+    - name: Run tests
+      shell: bash
+      run: |
+        source venv/bin/activate || source venv/Scripts/activate
+        make test
+        make typecheck
+    - name: Run integration tests
+      if: runner.os == 'Linux'
+      run: |
+        sudo apt-get install -y xvfb
+        source venv/bin/activate || source venv/Scripts/activate
+        env QT_DEBUG_PLUGINS=true xvfb-run --auto-servernum make test-integration;
+    - name: Package
+      shell: bash
+      run: |
+        source venv/bin/activate || source venv/Scripts/activate
+        make package
+    - name: Archive package
+      # upload-artifact flattens symlinks and drops exec bits. On macOS the
+      # PyInstaller bundle's top-level Qt libraries are symlinks into the
+      # Qt frameworks; as plain copies Qt cannot find its QtCore bundle and
+      # aw-qt segfaults at startup. A tarball keeps the layout intact.
+      shell: bash
+      run: tar -czf dist/aw-qt.tar.gz -C dist aw-qt
+    - name: Upload package
+      uses: actions/upload-artifact@v4
+      with:
+        name: builds-${{ runner.os }}-py${{ matrix.python_version }}
+        path: dist/aw-qt.tar.gz

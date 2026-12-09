@@ -1,0 +1,2012 @@
+use aw_server::{
+    config::AWConfig,
+    endpoints::{build_rocket, ServerState},
+};
+use lazy_static::lazy_static;
+use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::env;
+use std::fs::{create_dir_all, read_to_string, remove_file, OpenOptions};
+use std::net::{SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Condvar, Mutex, OnceLock};
+use std::thread;
+use std::time::Duration;
+#[cfg(target_os = "macos")]
+use tauri_plugin_autostart::MacosLauncher;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_updater::UpdaterExt;
+
+mod autostart;
+mod autostart_entry;
+mod config_edit;
+mod dirs;
+mod downloads;
+mod logging;
+mod manager;
+mod mini;
+mod module_alert_ui;
+mod profile;
+mod release_version;
+mod updater_ui;
+mod webkit_env;
+
+pub use profile::{export_profile, is_testing, resolve_profile, DEFAULT_PROFILE, TESTING_PROFILE};
+pub use webkit_env::apply as apply_webkit_env_workarounds;
+
+/// CLI arguments passed from main()
+#[derive(Debug)]
+pub struct CliArgs {
+    pub testing: bool,
+    pub verbose: bool,
+    pub port: Option<u16>,
+    pub daemon: bool,
+    pub mini: bool,
+    pub profile: String,
+}
+
+impl Default for CliArgs {
+    fn default() -> Self {
+        Self {
+            testing: false,
+            verbose: false,
+            port: None,
+            daemon: false,
+            mini: false,
+            profile: DEFAULT_PROFILE.to_string(),
+        }
+    }
+}
+
+static CLI_ARGS: OnceLock<CliArgs> = OnceLock::new();
+static DAEMON_MODE: OnceLock<bool> = OnceLock::new();
+static MINI_MODE: OnceLock<bool> = OnceLock::new();
+
+/// Returns true when running in headless daemon mode (no Tauri/GUI).
+pub(crate) fn is_daemon_mode() -> bool {
+    DAEMON_MODE.get().copied().unwrap_or(false)
+}
+
+/// Returns true when running in mini mode (tray + server, no Tauri WebView).
+pub(crate) fn is_mini_mode() -> bool {
+    MINI_MODE.get().copied().unwrap_or(false)
+}
+
+/// Set CLI args before calling run(). Must be called at most once.
+pub fn set_cli_args(args: CliArgs) {
+    CLI_ARGS.set(args).expect("CLI args already set");
+}
+
+fn get_cli_args() -> &'static CliArgs {
+    CLI_ARGS.get_or_init(CliArgs::default)
+}
+
+fn warn_if_custom_profile_shares_default_port(profile: &str, port: u16) {
+    if !profile::is_default(profile) && !profile::is_testing(profile) && port == 5600 {
+        warn!(
+            "profile '{profile}' is using port 5600; set `port` in its config or pass --port so it can run alongside the default instance"
+        );
+    }
+}
+
+fn log_profile_startup(profile: &str, port: u16) {
+    if profile::is_testing(profile) {
+        info!("Running in testing mode (port {port})");
+    } else if !profile::is_default(profile) {
+        info!("Running with profile '{profile}' (port {port})");
+    }
+    warn_if_custom_profile_shares_default_port(profile, port);
+}
+
+/// Single-instance plugin keyed per profile so named instances can run next to
+/// the default one. On Linux this is a D-Bus name suffix; on Windows/macOS the
+/// plugin still keys off the bundle identifier, so named profiles share that
+/// slot until the plugin grows an identifier override.
+fn single_instance_plugin<R: tauri::Runtime>(profile: &str) -> tauri::plugin::TauriPlugin<R> {
+    let lock_name = profile::lockfile_name(profile);
+    let callback = move |app: &tauri::AppHandle<R>, _args: Vec<String>, _cwd: String| {
+        let lock_path = get_runtime_path().join(&lock_name);
+        if let Some(parent) = lock_path.parent() {
+            if !parent.exists() {
+                create_dir_all(parent).expect("Failed to create runtime dir");
+            }
+        }
+        let _lock_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&lock_path)
+            .expect("Failed to open lock file");
+        info!("Another instance is running, quitting!");
+        #[cfg(not(target_os = "linux"))]
+        notify_already_running(app);
+        #[cfg(target_os = "linux")]
+        let _ = app;
+    };
+
+    #[cfg(target_os = "linux")]
+    {
+        tauri_plugin_single_instance::Builder::new()
+            .callback(callback)
+            .dbus_id(profile::single_instance_dbus_id(profile))
+            .build()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        tauri_plugin_single_instance::init(callback)
+    }
+}
+
+/// Tell the user why their launch did nothing: an instance is already running
+/// and holds the single-instance slot, so the new process was closed.
+///
+/// Without this the second launch is silent, which is indistinguishable from
+/// a broken install — the user has no way to learn that the running
+/// instance is an older build (for example an old AppImage path) that they
+/// should quit first.
+#[cfg(not(target_os = "linux"))]
+fn notify_already_running<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    let version = aw_server::version::version_string();
+    // `current_exe()` is a temporary mount for an AppImage run
+    // (`/tmp/.mount_*/aw-tauri`), which says nothing about which build is
+    // running; the registered path is the image the user launched.
+    let executable = crate::autostart_entry::expected_registered_path()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "(unknown path)".to_string());
+    let body = already_running_message(&version, &executable);
+    if let Err(e) = app
+        .notification()
+        .builder()
+        .title("ActivityWatch is already running")
+        .body(body)
+        .show()
+    {
+        warn!("Failed to show the already-running notification: {e}");
+    }
+}
+
+/// The body of the already-running notification.
+///
+/// It has to name the running version *and* the executable it runs from: when
+/// a user launches a newer AppImage, the older instance keeps the slot, and
+/// the executable path is what tells them which build is still in the way.
+#[cfg(any(not(target_os = "linux"), test))]
+fn already_running_message(version: &str, executable: &str) -> String {
+    format!(
+        "ActivityWatch {version} is already running.\n\nRunning from: {executable}\n\n\
+         The instance you just started was closed. Quit the running one first \
+         if you meant to start the new version."
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn rejected_launch_message(executable: &str) -> String {
+    format!(
+        "Another ActivityWatch instance is already running.\n\nRequested launch: {executable}\n\n\
+         Quit the running instance first if you meant to start this version."
+    )
+}
+
+/// Warn from the new process: an older primary does not have our notification
+/// callback. Leave arbitration and focus forwarding to the single-instance plugin.
+#[cfg(target_os = "linux")]
+fn warn_before_second_launch(profile: &str) {
+    let owned = (|| -> Result<bool, Box<dyn std::error::Error>> {
+        let connection = zbus::blocking::connection::Builder::session()?
+            .method_timeout(std::time::Duration::from_secs(2))
+            .build()?;
+        let proxy = zbus::blocking::fdo::DBusProxy::new(&connection)?;
+        let name = format!(
+            "{}.SingleInstance",
+            profile::single_instance_dbus_id(profile)
+        );
+        Ok(proxy.name_has_owner(name.as_str().try_into()?)?)
+    })();
+    if !matches!(owned, Ok(true)) {
+        return;
+    }
+    let executable = autostart_entry::expected_registered_path()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "(unknown path)".to_string());
+    let message = rejected_launch_message(&executable);
+    warn!("{message}");
+    if let Err(error) = notify_rust::Notification::new()
+        .summary("ActivityWatch is already running")
+        .body(&message)
+        .show()
+    {
+        warn!("Failed to show the second-launch warning: {error}");
+    }
+}
+
+use log::{error, info, trace, warn};
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{TrayIconBuilder, TrayIconId},
+    webview::WebviewWindowBuilder,
+    AppHandle, Manager, Url,
+};
+
+// AppHandle is cheap to clone and safe to share across threads, so it isn't behind a Mutex:
+// one would only serialize callers and be held across slow main-thread UI calls.
+static HANDLE: OnceLock<AppHandle> = OnceLock::new();
+lazy_static! {
+    static ref HANDLE_CONDVAR: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+}
+#[derive(Debug)]
+pub struct TrayIdWrapper(TrayIconId);
+
+impl Drop for TrayIdWrapper {
+    fn drop(&mut self) {
+        let (_lock, cvar) = &*TRAY_CONDVAR;
+        cvar.notify_all();
+    }
+}
+
+static TRAY_ID: OnceLock<TrayIdWrapper> = OnceLock::new();
+lazy_static! {
+    static ref TRAY_CONDVAR: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+}
+static CONFIG: OnceLock<UserConfig> = OnceLock::new();
+static FIRST_RUN: OnceLock<bool> = OnceLock::new();
+
+fn init_app_handle(handle: AppHandle) {
+    HANDLE.get_or_init(|| handle);
+    let (lock, cvar) = &*HANDLE_CONDVAR;
+    let mut started = lock.lock().expect("Failed to lock HANDLE_CONDVAR");
+    *started = true;
+    cvar.notify_all();
+}
+
+pub(crate) fn get_app_handle() -> &'static AppHandle {
+    HANDLE.get().expect("HANDLE not initialized")
+}
+
+fn init_tray_id(id: TrayIconId) {
+    TRAY_ID
+        .set(TrayIdWrapper(id))
+        .expect("failed to set TRAY_ID");
+    let (lock, _cvar) = &*TRAY_CONDVAR;
+    let mut initialized = lock.lock().expect("Failed to lock TRAY_CONDVAR");
+    *initialized = true;
+}
+
+pub(crate) fn get_tray_id() -> &'static TrayIconId {
+    let (lock, cvar) = &*TRAY_CONDVAR;
+    let mut initialized = lock.lock().expect("Failed to lock TRAY_CONDVAR");
+    while !*initialized {
+        initialized = cvar.wait(initialized).expect("Failed to wait for TRAY_ID");
+    }
+    &TRAY_ID.get().expect("TRAY_ID not initialized").0
+}
+
+// Escapes a value for use inside a double-quoted TOML basic string.
+fn toml_escape(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\u{08}' => escaped.push_str("\\b"),
+            '\t' => escaped.push_str("\\t"),
+            '\n' => escaped.push_str("\\n"),
+            '\u{0c}' => escaped.push_str("\\f"),
+            '\r' => escaped.push_str("\\r"),
+            '\u{00}'..='\u{1f}' | '\u{7f}' => {
+                escaped.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            _ => escaped.push(c),
+        }
+    }
+    escaped
+}
+
+fn write_formatted_config(config: &UserConfig, path: &Path) -> Result<(), std::io::Error> {
+    // Helper function to write the config prettier
+    let mut output = String::new();
+
+    output.push_str(&format!("port = {}\n", config.port));
+
+    output.push_str("discovery_paths = [");
+    if !config.discovery_paths.is_empty() {
+        output.push('\n');
+        for path in &config.discovery_paths {
+            output.push_str(&format!(
+                "  \"{}\",\n",
+                toml_escape(path.to_str().unwrap_or_default())
+            ));
+        }
+        output.push(']');
+    } else {
+        output.push_str("]\n");
+    }
+    output.push_str("\n\n");
+
+    // Add autostart section
+    output.push_str("[autostart]\n");
+    output.push_str(&format!("enabled = {}\n", config.autostart.enabled));
+    output.push_str(&format!("minimized = {}\n", config.autostart.minimized));
+
+    // Format modules with one per line
+    output.push_str("modules = [\n");
+    for module in &config.autostart.modules {
+        match module {
+            ModuleEntry::Simple(name) => {
+                output.push_str(&format!("  \"{}\",\n", toml_escape(name)));
+            }
+            ModuleEntry::Full { name, args } => {
+                output.push_str(&format!(
+                    "  {{ name = \"{}\", args = \"{}\" }},\n",
+                    toml_escape(name),
+                    toml_escape(args)
+                ));
+            }
+        }
+    }
+
+    if !config.autostart.modules.is_empty() {
+        output.truncate(output.len() - 2); // Remove last comma and newline
+        output.push('\n'); // Add back just the newline
+    }
+    output.push_str("]\n\n");
+
+    // Add updates section
+    output.push_str("[updates]\n");
+    output.push_str(&format!(
+        "auto_download = {}\n",
+        config.updates.auto_download
+    ));
+
+    // Add module_args section, for modules that aren't autostarted but still need args
+    // when launched manually (e.g. from the tray menu) or restarted after a crash
+    if !config.module_args.is_empty() {
+        output.push_str("\n[module_args]\n");
+        for (name, args) in &config.module_args {
+            output.push_str(&format!(
+                "\"{}\" = \"{}\"\n",
+                toml_escape(name),
+                toml_escape(args)
+            ));
+        }
+    }
+
+    config_edit::write_atomic(path, output)
+}
+
+/// When to run python aw-server's database import, as standalone
+/// aw-server-rust does (`aw-server/src/main.rs`). `None`: don't.
+/// `Some(force)`: import, with `force` bypassing the datastore's
+/// "freshly created" check.
+///
+/// Default profile only, never in testing mode: the python database it
+/// reads is the default one, so other profiles would copy in real data.
+/// - Fresh database: the normal first-start import.
+/// - Windows, database just migrated out of v0.14.0's Roaming location
+///   (`aw_server::dirs::migrated_v0140_default_database`): v0.14.0 created
+///   it while looking for the python database in the wrong place, so it
+///   never imported anything. Run the import once now. Once-only because
+///   the migration itself happens once; idempotent because events that are
+///   already present are skipped.
+fn legacy_import_mode(
+    profile: &str,
+    testing: bool,
+    db_exists: bool,
+    migrated_v0140: bool,
+) -> Option<bool> {
+    if !profile::is_default(profile) || testing {
+        None
+    } else if !db_exists {
+        Some(false)
+    } else if migrated_v0140 {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Run python aw-server's database import if [`legacy_import_mode`] says so.
+/// Must run after `aw_server::dirs::db_path` (which does the v0.14.0
+/// migration) and before anything else opens `db_path`: the unforced import
+/// only happens when the file is created. At most once per process.
+pub(crate) fn legacy_import_if_needed(db_path: &str, profile: &str, testing: bool) {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(force) = legacy_import_mode(
+        profile,
+        testing,
+        Path::new(db_path).exists(),
+        aw_server::dirs::migrated_v0140_default_database(),
+    ) else {
+        return;
+    };
+    if DONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    if force {
+        info!(
+            "Database was migrated from the v0.14.0 location; running the python \
+             aw-server import that v0.14.0 skipped (if a python database exists)"
+        );
+    } else {
+        info!("Fresh database, checking for a python aw-server database to import");
+    }
+    let ds = aw_datastore::Datastore::new_with_legacy_import_opts(
+        db_path.to_string(),
+        aw_datastore::LegacyImportOptions {
+            enabled: true,
+            force,
+            db_path_override: None,
+        },
+    );
+    // The import runs in the worker before it serves requests; wait for it.
+    // aw_datastore's own messages are filtered out at the default log level,
+    // so report the outcome here.
+    match ds.get_buckets() {
+        Ok(buckets) => info!(
+            "Database has {} buckets after the import check",
+            buckets.len()
+        ),
+        Err(e) => warn!("Could not read buckets after import check: {e:?}"),
+    }
+    ds.close();
+}
+
+/// Read `aw-notify.enabled` from the settings datastore.
+/// Uses the server worker so settings never compete with its SQLite writer.
+/// Returns `false` on any error so aw-notify never autostarts by accident.
+pub(crate) fn read_notify_enabled(ds: &aw_datastore::Datastore) -> bool {
+    match ds.get_key_value("settings.aw-notify") {
+        Ok(val) => serde_json::from_str::<serde_json::Value>(&val)
+            .ok()
+            .and_then(|v| v.get("enabled")?.as_bool())
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+/// Read the honor-system `supporter` flag from the settings datastore.
+///
+/// aw-webui writes `POST /api/0/settings/supporter` with a bare boolean once the
+/// user says they already support ActivityWatch, and skips the write while it is
+/// false. A missing key, invalid JSON or any non-boolean-true value therefore all
+/// mean "not a supporter", which keeps today's behaviour: show the support item.
+pub(crate) fn read_supporter(ds: &aw_datastore::Datastore) -> bool {
+    match ds.get_key_value("settings.supporter") {
+        Ok(val) => serde_json::from_str::<serde_json::Value>(&val)
+            .map(|v| v.as_bool() == Some(true))
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+/// Write `aw-notify.enabled` to the settings datastore, preserving all other keys.
+/// The field update runs inside the server worker, so a settings API write that
+/// lands between a read and this write cannot be reverted by a stale snapshot.
+/// Returns `true` once the write is committed, `false` on any datastore error.
+pub(crate) fn write_notify_enabled(ds: &aw_datastore::Datastore, enabled: bool) -> bool {
+    if let Err(e) = ds.set_json_field_and_commit(
+        "settings.aw-notify",
+        "enabled",
+        serde_json::Value::Bool(enabled),
+    ) {
+        error!("Failed to write aw-notify.enabled: {:?}", e);
+        false
+    } else {
+        true
+    }
+}
+
+/// Flush the shared worker before exit, without trapping Quit behind another writer.
+pub(crate) fn close_datastore(datastore: &aw_datastore::Datastore) -> bool {
+    let datastore = datastore.clone();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        datastore.close();
+        let _ = tx.send(());
+    });
+    if let Err(err) = rx.recv_timeout(Duration::from_secs(5)) {
+        error!("Database shutdown did not finish: {err}; pending writes may be lost");
+        false
+    } else {
+        true
+    }
+}
+
+pub fn is_port_available(port: u16) -> std::io::Result<bool> {
+    let addr = format!("127.0.0.1:{}", port)
+        .parse::<SocketAddr>()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+
+    match TcpListener::bind(addr) {
+        Ok(_) => Ok(true), // Port is available
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::AddrInUse {
+                Ok(false) // Port is in use
+            } else {
+                Err(e) // Other error occurred
+            }
+        }
+    }
+}
+
+pub(crate) fn is_first_run() -> &'static bool {
+    FIRST_RUN.get().expect("FIRST_RUN not initialized")
+}
+
+pub fn handle_first_run() {
+    let first_run = is_first_run();
+    if *first_run {
+        thread::spawn(|| {
+            let app = get_app_handle();
+            app.notification()
+                .builder()
+                .title("Aw-Tauri")
+                .body("Welcome to Aw-Tauri! Click on the tray icon to launch the dashboard")
+                .show()
+                .expect("Failed to show first run notification");
+            if let Some(window) = app.webview_windows().get("main") {
+                window.show().expect("Failed to show main window");
+            }
+        });
+    }
+}
+
+fn build_dashboard_url(port: u16, api_key: Option<&str>) -> Url {
+    let mut url =
+        Url::parse(&format!("http://localhost:{port}/")).expect("Failed to parse localhost url");
+
+    if let Some(api_key) = api_key.filter(|key| !key.is_empty()) {
+        url.query_pairs_mut().append_pair("token", api_key);
+    }
+
+    url
+}
+
+pub fn listen_for_lockfile() {
+    let lock_name = profile::lockfile_name(&get_cli_args().profile);
+    thread::spawn(move || {
+        let runtime_path = get_runtime_path();
+        loop {
+            let watcher = match SpecificFileWatcher::new(&runtime_path, &lock_name) {
+                Ok(w) => w,
+                Err(e) => {
+                    warn!("Failed to create file watcher: {}. Retrying in 2s...", e);
+                    thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+            };
+
+            loop {
+                match watcher.wait_for_file() {
+                    Ok(()) => {
+                        // One lock file write usually produces several events (Create, then
+                        // Modify). The first one removes the file; treat NotFound on the rest as
+                        // already handled rather than panicking and killing this thread.
+                        match remove_file(get_runtime_path().join(&lock_name)) {
+                            Ok(()) => log::info!("Lock file detected"),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(e) => warn!("Failed to remove lock file: {e}"),
+                        }
+                        let app = get_app_handle();
+                        if let Some(window) = app.webview_windows().get("main") {
+                            if let Err(e) = window.show().and_then(|()| window.set_focus()) {
+                                warn!("Failed to show main window: {e}");
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!("File watcher exited: {}. Relaunching in 1s...", e);
+                        thread::sleep(Duration::from_secs(1));
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+pub struct SpecificFileWatcher {
+    #[allow(dead_code)]
+    watcher: RecommendedWatcher,
+    rx: mpsc::Receiver<Result<Event, notify::Error>>,
+    target_file: PathBuf,
+}
+
+impl SpecificFileWatcher {
+    pub fn new<P: AsRef<Path>>(dir_path: P, filename: &str) -> Result<Self, notify::Error> {
+        let (tx, rx) = mpsc::channel();
+
+        let target_file = dir_path.as_ref().join(filename);
+
+        // Configure the watcher with minimal overhead
+        let config = Config::default().with_poll_interval(Duration::from_secs(1));
+
+        // Create a watcher
+        let mut watcher = RecommendedWatcher::new(tx, config)?;
+
+        watcher.watch(dir_path.as_ref(), RecursiveMode::NonRecursive)?;
+
+        Ok(Self {
+            watcher,
+            rx,
+            target_file,
+        })
+    }
+
+    pub fn wait_for_file(&self) -> Result<(), Box<dyn std::error::Error>> {
+        for result in self.rx.iter() {
+            match result {
+                Ok(event) => match event.kind {
+                    EventKind::Create(_) | EventKind::Modify(_)
+                        if event.paths.iter().any(|p| p == &self.target_file) =>
+                    {
+                        return Ok(());
+                    }
+                    _ => {}
+                },
+                Err(e) => warn!("Watch error: {}", e),
+            }
+        }
+        Err("Watcher channel closed".into())
+    }
+}
+
+// Module representation that can be either a string or an object with name/args
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ModuleEntry {
+    Simple(String),
+    Full {
+        name: String,
+        #[serde(default = "String::new")]
+        args: String,
+    },
+}
+
+impl ModuleEntry {
+    pub fn name(&self) -> &str {
+        match self {
+            ModuleEntry::Simple(name) => name,
+            ModuleEntry::Full { name, .. } => name,
+        }
+    }
+
+    pub fn args(&self) -> &str {
+        match self {
+            ModuleEntry::Simple(_) => "",
+            ModuleEntry::Full { args, .. } => args,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutostartConfig {
+    pub enabled: bool,
+    pub minimized: bool,
+    pub modules: Vec<ModuleEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdatesConfig {
+    /// When true, download updates as soon as they are found.
+    /// When false, prompt the user before starting the download.
+    #[serde(default = "default_auto_download")]
+    pub auto_download: bool,
+}
+
+fn default_auto_download() -> bool {
+    true
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self {
+            auto_download: default_auto_download(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserConfig {
+    pub port: u16,
+    pub discovery_paths: Vec<PathBuf>,
+    pub autostart: AutostartConfig,
+    /// Default args by module name, applied even if the module isn't autostarted.
+    #[serde(default)]
+    pub module_args: BTreeMap<String, String>,
+    #[serde(default)]
+    pub updates: UpdatesConfig,
+}
+
+impl Default for UserConfig {
+    fn default() -> Self {
+        let discovery_paths = dirs::get_discovery_paths();
+
+        // Build default modules list based on platform
+        #[cfg(target_os = "linux")]
+        let modules = {
+            let is_wayland = env::var("XDG_SESSION_TYPE")
+                .map(|s| s == "wayland")
+                .unwrap_or(false)
+                || env::var("WAYLAND_DISPLAY").is_ok();
+            // Check install-relative paths too: they're searched at runtime
+            // even though they aren't persisted (see dirs::get_discovery_paths).
+            let search: Vec<PathBuf> = discovery_paths
+                .iter()
+                .cloned()
+                .chain(dirs::get_install_discovery_paths())
+                .collect();
+            default_linux_modules(module_available("aw-awatcher", &search), is_wayland)
+        };
+        // On non-Linux platforms, use traditional watchers
+        #[cfg(not(target_os = "linux"))]
+        let modules = vec!["aw-watcher-afk", "aw-watcher-window"];
+        let modules = modules
+            .into_iter()
+            .map(|name| ModuleEntry::Simple(name.to_string()))
+            .collect();
+
+        UserConfig {
+            port: 5600,
+            discovery_paths,
+            autostart: AutostartConfig {
+                enabled: true,
+                minimized: true,
+                modules,
+            },
+            module_args: BTreeMap::new(),
+            updates: UpdatesConfig {
+                auto_download: true,
+            },
+        }
+    }
+}
+
+/// First-run watchers on Linux. aw-awatcher (Rust, covers window + AFK on X11
+/// and Wayland) is preferred when it's installed, e.g. bundled in a
+/// self-contained deb/rpm/AppImage. Without it, keep the previous defaults so
+/// installs that only have the Python watchers still record activity: the
+/// Python window watcher can't see Wayland windows, so Wayland still gets
+/// aw-awatcher.
+#[cfg(any(target_os = "linux", test))]
+fn default_linux_modules(awatcher_available: bool, is_wayland: bool) -> Vec<&'static str> {
+    if awatcher_available || is_wayland {
+        vec!["aw-awatcher"]
+    } else {
+        vec!["aw-watcher-afk", "aw-watcher-window"]
+    }
+}
+
+/// Whether the module manager would find module `name` in `discovery_paths` or
+/// `$PATH`, using the same search (including `aw-*` subdirectories).
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn module_available(name: &str, discovery_paths: &[PathBuf]) -> bool {
+    let path_var = env::var_os("PATH").unwrap_or_default();
+    let dirs = discovery_paths
+        .iter()
+        .cloned()
+        .chain(env::split_paths(&path_var))
+        .collect();
+    manager::find_modules_in(dirs, &[]).contains_key(name)
+}
+
+fn get_config_path() -> PathBuf {
+    dirs::get_config_path()
+}
+
+fn get_runtime_path() -> PathBuf {
+    dirs::get_runtime_dir()
+}
+
+pub(crate) fn get_config() -> &'static UserConfig {
+    CONFIG.get_or_init(|| {
+        let config_path = get_config_path();
+        if config_path.exists() {
+            FIRST_RUN.set(false).expect("Failed to set FIRST_RUN");
+            let config_str = read_to_string(&config_path).expect("Failed to read config file");
+
+            // Try to parse the config file
+            match toml::from_str::<UserConfig>(&config_str) {
+                Ok(config) => config,
+                Err(e) => {
+                    warn!("Failed to parse config file: {}. Using default config.", e);
+
+                    if !is_daemon_mode() && !is_mini_mode() {
+                        let app = get_app_handle();
+                        app.dialog()
+                            .message("Malformed config file. Using default config.")
+                            .kind(MessageDialogKind::Error)
+                            .title("Error")
+                            .show(|_| {});
+                    }
+
+                    UserConfig::default()
+                }
+            }
+        } else {
+            FIRST_RUN.set(true).expect("failed to set FIRST_RUN");
+
+            let config = UserConfig::default();
+            create_dir_all(config_path.parent().unwrap()).expect("Failed to create config dir");
+            write_formatted_config(&config, &config_path).expect("Failed to write config file");
+            config
+        }
+    })
+}
+
+/// Run without a GUI: start the server and module manager, block until a signal
+/// is received, then cleanly stop all modules.
+fn run_daemon() {
+    let cli_args = get_cli_args();
+    let testing = cli_args.testing;
+
+    let config = get_config();
+    let port = cli_args
+        .port
+        .unwrap_or(if testing { 5666 } else { config.port });
+
+    if !is_port_available(port).expect("Failed to check port availability") {
+        eprintln!("Error: port {} is already in use", port);
+        std::process::exit(1);
+    }
+
+    let mut aw_config = aw_server::config::create_config(&cli_args.profile, None);
+    aw_config.port = port;
+
+    let db_path = match aw_server::dirs::db_path(&cli_args.profile) {
+        Ok(path) => match path.to_str() {
+            Some(s) => s.to_string(),
+            None => {
+                eprintln!("Error: database path is not valid UTF-8");
+                std::process::exit(1);
+            }
+        },
+        Err(_) => {
+            eprintln!("Error: failed to get db path");
+            std::process::exit(1);
+        }
+    };
+    legacy_import_if_needed(&db_path, &cli_args.profile, testing);
+    let datastore = aw_datastore::Datastore::new(db_path, false);
+    let daemon_notify_enabled = read_notify_enabled(&datastore);
+    // The tray leaves out its support item once the user says they already support us.
+    manager::set_supporter(read_supporter(&datastore));
+    let device_id = aw_server::device_id::get_device_id();
+
+    let asset_path_opt = match std::env::var("AW_WEBUI_DIR") {
+        Ok(path_str) => {
+            let asset_path = PathBuf::from(&path_str);
+            if asset_path.exists() {
+                info!("Using webui path: {}", path_str);
+                Some(asset_path)
+            } else {
+                panic!("Path set via AW_WEBUI_DIR does not exist");
+            }
+        }
+        Err(_) => {
+            info!("Using bundled assets");
+            None
+        }
+    };
+
+    let shutdown_datastore = datastore.clone();
+    let server_state = ServerState::new(
+        datastore,
+        aw_server::endpoints::AssetResolver::new(asset_path_opt),
+        device_id,
+    );
+
+    log_profile_startup(&cli_args.profile, port);
+    info!("Starting aw-tauri in daemon mode on port {port}");
+
+    // Build Tokio runtime first so we can spawn Rocket before starting modules
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Failed to build Tokio runtime");
+
+    // Spawn Rocket first so it begins binding the port before watchers start
+    // connecting — matches the GUI path ordering (spawn then start_manager)
+    let rocket_handle = rt.spawn(build_rocket(server_state, aw_config).launch());
+
+    // Start module manager after Rocket is already starting up.
+    // Pass the CLI-computed port so --testing and --port are respected.
+    let manager_state = manager::start_manager_with_notify(port, daemon_notify_enabled);
+
+    // Wait for server shutdown (Rocket handles SIGINT/SIGTERM cleanly)
+    // Use match instead of expect so that stop_modules() always runs —
+    // even if the Rocket task panics, we clean up watcher child processes.
+    // Track whether the exit was abnormal so we can propagate a non-zero
+    // exit code after cleanup — required for systemd/Docker restart policies.
+    let exit_error = match rt.block_on(rocket_handle) {
+        Ok(Err(e)) => {
+            error!("Server exited with error: {:?}", e);
+            true
+        }
+        Err(join_err) => {
+            error!("Rocket task panicked: {:?}", join_err);
+            true
+        }
+        Ok(Ok(_)) => {
+            info!("Server shutdown cleanly");
+            false
+        }
+    };
+
+    info!("Server stopped, shutting down modules");
+    manager_state
+        .lock()
+        .expect("Failed to lock manager state")
+        .stop_modules();
+
+    close_datastore(&shutdown_datastore);
+
+    if exit_error {
+        std::process::exit(1);
+    }
+}
+
+/// Prepare the aw-server state, config, and dashboard URL.
+/// Shared by mini mode and the Tauri GUI mode.
+pub(crate) fn prepare_aw_server(
+    user_config: &UserConfig,
+    cli_args: &CliArgs,
+) -> Result<(Url, ServerState, AWConfig, String), String> {
+    let testing = cli_args.testing;
+    let legacy_import = false;
+
+    let mut aw_config = aw_server::config::create_config(&cli_args.profile, None);
+
+    // Port priority: CLI flag > testing default (5666) > config file
+    let port = cli_args
+        .port
+        .unwrap_or(if testing { 5666 } else { user_config.port });
+    aw_config.port = port;
+
+    // Check port availability before opening the datastore — opening the SQLite
+    // store acquires a lock, so bail on a busy port first (matches run_daemon's order).
+    if !is_port_available(port).map_err(|e| format!("Failed to check port availability: {e}"))? {
+        return Err(format!("Port {} is already in use", port));
+    }
+
+    let db_path = aw_server::dirs::db_path(&cli_args.profile)
+        .map_err(|_| "Failed to get db path".to_string())?
+        .to_str()
+        .ok_or_else(|| "Database path is not valid UTF-8".to_string())?
+        .to_string();
+    legacy_import_if_needed(&db_path, &cli_args.profile, testing);
+    let device_id = aw_server::device_id::get_device_id();
+
+    let webui_var = std::env::var("AW_WEBUI_DIR");
+
+    let asset_path_opt = if let Ok(path_str) = &webui_var {
+        let asset_path = PathBuf::from(path_str);
+        if asset_path.exists() {
+            info!("Using webui path: {}", path_str);
+            Some(asset_path)
+        } else {
+            return Err("Path set via env var AW_WEBUI_DIR does not exist".to_string());
+        }
+    } else {
+        info!("Using bundled assets");
+        None
+    };
+
+    let server_state = ServerState::new(
+        aw_datastore::Datastore::new(db_path.clone(), legacy_import),
+        aw_server::endpoints::AssetResolver::new(asset_path_opt),
+        device_id,
+    );
+    log_profile_startup(&cli_args.profile, port);
+    let dashboard_api_key = aw_config
+        .auth
+        .api_key
+        .as_deref()
+        .filter(|key| !key.is_empty());
+    if dashboard_api_key.is_some() {
+        info!("Bootstrapping aw-webui API token into dashboard URL");
+    }
+    let dashboard_url = build_dashboard_url(port, dashboard_api_key);
+    Ok((dashboard_url, server_state, aw_config, db_path))
+}
+
+/// Run the lightweight mini mode: tray + server, no Tauri WebView.
+pub fn run_mini() {
+    MINI_MODE.set(true).expect("MINI_MODE already set");
+    mini::run();
+}
+
+// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
+#[tauri::command]
+fn greet(name: &str) -> String {
+    format!("Hello, {}! You've been greeted from Rust!", name)
+}
+
+#[tauri::command]
+fn open_external(url: String, app: tauri::AppHandle) {
+    info!("Opening external URL in browser: {}", url);
+    if let Err(e) = app.opener().open_url(&url, None::<&str>) {
+        warn!("Failed to open URL in browser: {}", e);
+    }
+}
+
+/// Downloads and installs an update, showing a progress dialog.
+/// Logs progress in 10% increments (rather than on every chunk) to avoid
+/// flooding the log file. Does **not** restart automatically — the user must
+/// click "Restart Now" in the progress dialog after install succeeds.
+async fn download_and_install_update(handle: AppHandle, update: tauri_plugin_updater::Update) {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    let update_version = update.version.clone();
+    let progress_window = updater_ui::show_progress_window(&handle, &update_version);
+
+    let downloaded = AtomicUsize::new(0);
+    let last_logged_percent = AtomicU64::new(u64::MAX);
+    let last_ui_percent = AtomicU64::new(u64::MAX);
+    let last_status_bytes = AtomicUsize::new(0);
+    let window_for_progress = progress_window.clone();
+
+    let install_result = update
+        .download_and_install(
+            move |chunk_length, total_length| {
+                let current = downloaded.fetch_add(chunk_length, Ordering::Relaxed) + chunk_length;
+                if let Some(total) = total_length {
+                    let percent = (current as f64 / total as f64) * 100.0;
+                    let bucket = (percent as u64).min(100) / 10 * 10;
+                    let last = last_logged_percent.swap(bucket, Ordering::Relaxed);
+                    if last == u64::MAX || bucket > last {
+                        info!("Update progress: {}/{} bytes ({}%)", current, total, bucket);
+                    }
+
+                    // Update the dialog roughly once per percent to keep UI responsive
+                    // without flooding eval calls on tiny chunks.
+                    let ui_bucket = (percent as u64).min(100);
+                    let last_ui = last_ui_percent.swap(ui_bucket, Ordering::Relaxed);
+                    if last_ui == u64::MAX || ui_bucket > last_ui {
+                        if let Some(ref window) = window_for_progress {
+                            updater_ui::set_progress(window, percent, current, Some(total));
+                        }
+                    }
+                } else if let Some(ref window) = window_for_progress {
+                    // Unknown total size — keep indeterminate bar; refresh status every ~256 KiB.
+                    let last = last_status_bytes.load(Ordering::Relaxed);
+                    if current == chunk_length || current.saturating_sub(last) >= 256 * 1024 {
+                        last_status_bytes.store(current, Ordering::Relaxed);
+                        updater_ui::set_status(
+                            window,
+                            &format!("Downloading… {} bytes", current),
+                            None,
+                        );
+                    }
+                }
+            },
+            {
+                let window_for_done = progress_window.clone();
+                let version_for_done = update_version.clone();
+                move || {
+                    info!(
+                        "Update download finished. Installing update v{}...",
+                        version_for_done
+                    );
+                    if let Some(ref window) = window_for_done {
+                        updater_ui::set_installing(window);
+                    }
+                }
+            },
+        )
+        .await;
+
+    match install_result {
+        Ok(()) => {
+            info!(
+                "Update v{} installed. Waiting for user to restart.",
+                update_version
+            );
+            if let Some(ref window) = progress_window {
+                updater_ui::set_ready(window);
+            } else {
+                // Fallback if the progress window could not be created.
+                let app = handle.clone();
+                handle
+                    .dialog()
+                    .message(format!(
+                        "Update v{} has been installed.\n\nRestart ActivityWatch now to apply it?",
+                        update_version
+                    ))
+                    .title("Update Ready")
+                    .show(move |confirmed| {
+                        if confirmed {
+                            info!("User confirmed restart after update install.");
+                            app.restart();
+                        } else {
+                            info!("User deferred restart after update install.");
+                        }
+                    });
+            }
+        }
+        Err(e) => {
+            warn!("Failed to install update: {}", e);
+            if let Some(ref window) = progress_window {
+                updater_ui::set_error(window, &format!("Update failed: {}", e));
+            } else {
+                handle
+                    .dialog()
+                    .message(format!("Failed to install update:\n\n{}", e))
+                    .kind(MessageDialogKind::Error)
+                    .title("Update Failed")
+                    .show(|_| {});
+            }
+        }
+    }
+}
+
+/// Returns true if the user has opted out of update checks via
+/// `AW_DISABLE_AUTO_UPDATE` (truthy values: 1, true, yes, on).
+fn updates_disabled_via_env() -> bool {
+    env::var("AW_DISABLE_AUTO_UPDATE")
+        .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+fn restart_app(app: AppHandle) {
+    info!("Restart requested from update progress dialog.");
+    app.restart();
+}
+
+#[tauri::command]
+fn close_update_progress(app: AppHandle) {
+    info!("Closing update progress dialog without restarting.");
+    updater_ui::close_progress_window(&app);
+}
+
+/// Whether the app is registered to start at login, according to the OS.
+#[tauri::command]
+fn get_autostart_enabled(app: AppHandle) -> Result<bool, String> {
+    autostart::is_registered(&app)
+}
+
+/// Registers or unregisters the app for autostart and persists the choice to
+/// the config file. Returns the state read back from the OS.
+#[tauri::command]
+fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    let actual = autostart::set_enabled(&app, enabled)?;
+    autostart::sync_menu_item(actual);
+    Ok(actual)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    // Apply the bundle identity before GUI, mini or headless server startup.
+    if let Some(version) = release_version::bundle_version() {
+        aw_server::version::set_version_override(version);
+    }
+
+    // Rotate log if needed (before initializing logging)
+    if let Err(e) = logging::rotate_log_if_needed() {
+        eprintln!("Failed to rotate log: {}", e);
+    }
+
+    let cli_args = get_cli_args();
+
+    // Set verbose env var before logging init so it picks it up
+    if cli_args.verbose {
+        std::env::set_var("AW_DEBUG", "1");
+    }
+
+    // Initialize logging
+    if let Err(e) = logging::setup_logging() {
+        // Can't use log here since logging isn't initialized yet
+        eprintln!("Failed to initialize logging: {}", e);
+    }
+    webkit_env::log_applied();
+
+    if cli_args.daemon {
+        DAEMON_MODE.set(true).expect("DAEMON_MODE already set");
+        run_daemon();
+        return;
+    }
+
+    if cli_args.mini {
+        run_mini();
+        return;
+    }
+
+    #[cfg(target_os = "linux")]
+    warn_before_second_launch(&cli_args.profile);
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin({
+            // AppleScript login items silently drop extra arguments; LaunchAgent
+            // writes a plist with ProgramArguments so --profile survives relogin.
+            let mut builder = tauri_plugin_autostart::Builder::new();
+            if let Some(app_name) = profile::autostart_app_name(&cli_args.profile) {
+                builder = builder
+                    .app_name(app_name)
+                    .args(["--profile", cli_args.profile.as_str()]);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                builder = builder.macos_launcher(if profile::is_default(&cli_args.profile) {
+                    MacosLauncher::AppleScript
+                } else {
+                    MacosLauncher::LaunchAgent
+                });
+            }
+            builder.build()
+        })
+        .plugin(single_instance_plugin(&cli_args.profile))
+        // Serve the module-alert HTML with a valid Origin for the webview.
+        .register_uri_scheme_protocol(module_alert_ui::URI_SCHEME, |_ctx, _request| {
+            tauri::http::Response::builder()
+                .status(200)
+                .header("Content-Type", "text/html; charset=utf-8")
+                .body(module_alert_ui::ALERT_HTML.as_bytes().to_vec())
+                .unwrap()
+        })
+        // Serve the update progress HTML with a valid Origin so IPC invoke works
+        // (data: URLs fail with "Origin header is not a valid url").
+        .register_uri_scheme_protocol(updater_ui::URI_SCHEME, |_ctx, _request| {
+            tauri::http::Response::builder()
+                .status(200)
+                .header("Content-Type", "text/html; charset=utf-8")
+                .body(updater_ui::PROGRESS_HTML.as_bytes().to_vec())
+                .unwrap()
+        })
+        .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            {
+                //TODO: Some of this setup could run concurrently. Could slash a few 100ms in startup?
+                init_app_handle(app.handle().clone());
+                let user_config = get_config();
+                // Bring the OS login item in line with `[autostart] enabled`.
+                autostart::sync_from_config(app.handle());
+
+                let (dashboard_url, server_state, aw_config, _) =
+                    match prepare_aw_server(user_config, cli_args) {
+                        Ok(server) => server,
+                        Err(message) => {
+                            // Show the error and exit once it's dismissed. Panicking here, as
+                            // before, killed the process before the dialog ever appeared.
+                            error!("{message}");
+                            app.dialog()
+                                .message(message)
+                                .kind(MessageDialogKind::Error)
+                                .title("Error")
+                                .show(|_| std::process::exit(1));
+                            return Ok(());
+                        }
+                    };
+                // Keep a handle to the server worker for startup and tray settings.
+                // A missing key / invalid JSON / any error → false so
+                // aw-notify never autostarts unless the user explicitly enables it.
+                let notify_datastore = server_state.datastore.clone();
+                let notify_enabled = read_notify_enabled(&notify_datastore);
+                // Seed the tray's support-item visibility before the first menu build.
+                manager::set_supporter(read_supporter(&notify_datastore));
+                // Capture port before aw_config is moved into build_rocket so the
+                // manager uses the CLI-computed port (--port / --testing) rather
+                // than the raw config-file default from get_config().port.
+                let server_port = aw_config.port;
+                let rocket_handle =
+                    tauri::async_runtime::spawn(build_rocket(server_state, aw_config).launch());
+                // Create main window programmatically to attach initialization script.
+                // The script intercepts clicks on external links and opens them in the system
+                // browser via the open_external Tauri command. This approach works reliably for
+                // SPA-generated links where on_navigation (which only fires for top-level
+                // webview navigations) would miss JS-driven internal route changes.
+                let download_destinations = Mutex::new(downloads::Destinations::default());
+                let _main_window = WebviewWindowBuilder::new(
+                    app,
+                    "main",
+                    tauri::WebviewUrl::External(dashboard_url),
+                )
+                .title(profile::window_title(&cli_args.profile))
+                .inner_size(800.0, 600.0)
+                .zoom_hotkeys_enabled(true)
+                .visible(false)
+                .on_download(move |webview, event| {
+                    match event {
+                        tauri::webview::DownloadEvent::Requested { destination, .. } => {
+                            let resolved = webview.app_handle().path().download_dir()
+                                .map_err(|error| error.to_string())
+                                .and_then(|dir| download_destinations.lock()
+                                    .map_err(|_| "Download destination tracking unavailable".to_string())?
+                                    .destination(&dir, destination));
+                            match resolved {
+                                Ok(path) => {
+                                    info!("Saving download to {}", path.display());
+                                    *destination = path;
+                                    true
+                                }
+                                Err(error) => {
+                                    warn!("Cannot save download: {error}");
+                                    webview.app_handle().dialog()
+                                        .message(format!("Cannot save export to Downloads: {error}"))
+                                        .kind(MessageDialogKind::Error)
+                                        .title("Export failed")
+                                        .show(|_| {});
+                                    false
+                                }
+                            }
+                        }
+                        tauri::webview::DownloadEvent::Finished { path, success, .. } => {
+                            info!("Download finished: success={success} path={path:?}");
+                            if !success {
+                                webview.app_handle().dialog()
+                                    .message("The native downloader reported a failure. A complete backup could not be confirmed. Check Downloads and available disk space before retrying.")
+                                    .kind(MessageDialogKind::Error)
+                                    .title("Export failed")
+                                    .show(|_| {});
+                            }
+                            true
+                        }
+                        _ => true,
+                    }
+                })
+                .initialization_script(
+                    r#"
+                    document.addEventListener('click', function(e) {
+                        var el = e.target;
+                        while (el && el.tagName !== 'A') { el = el.parentElement; }
+                        // Blob exports belong to the webview's native download handler,
+                        // not the OS URL opener (which cannot resolve webview blob URLs).
+                        if (el && el.href && el.href.startsWith('blob:') && el.hasAttribute('download')) { return; }
+                        // javascript: pseudo-links are not real navigation targets; let
+                        // the page's own handlers run instead of handing them to the OS opener.
+                        if (el && el.protocol === 'javascript:') { return; }
+                        if (el && el.href && !/^(https?:\/\/(localhost|127\.0\.0\.1)|tauri:|about:)/.test(el.href)) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            window.__TAURI_INTERNALS__.invoke('open_external', { url: el.href });
+                        }
+                    }, true);
+                    "#,
+                )
+                .build()
+                .expect("Failed to create main window");
+                let manager_state = manager::start_manager_with_notify(
+                    server_port,
+                    notify_enabled,
+                );
+
+                // Rocket handles SIGINT/SIGTERM (and SIGHUP on Unix) by shutting the server down.
+                // Nothing else would end the app then, so stop the modules and exit with it.
+                let server_manager_state = manager_state.clone();
+                let server_app = app.handle().clone();
+                let shutdown_datastore = notify_datastore.clone();
+                tauri::async_runtime::spawn(async move {
+                    let exit_code = match rocket_handle.await {
+                        Ok(Ok(_)) => {
+                            info!("Server shut down, exiting");
+                            0
+                        }
+                        Ok(Err(e)) => {
+                            error!("Server exited with error: {e:?}");
+                            1
+                        }
+                        Err(join_err) => {
+                            error!("Rocket task panicked: {join_err:?}");
+                            1
+                        }
+                    };
+                    if let Ok(mut state) = server_manager_state.lock() {
+                        state.stop_modules();
+                    }
+                    close_datastore(&shutdown_datastore);
+                    server_app.exit(exit_code);
+                });
+
+                let open = MenuItem::with_id(app, "open", "Open Dashboard", true, None::<&str>)
+                    .expect("Failed to create open menu item");
+                let quit = MenuItem::with_id(app, "quit", "Quit ActivityWatch", true, None::<&str>)
+                    .expect("Failed to create quit menu item");
+                let autostart_item = autostart::build_menu_item(app.handle());
+
+                // Placeholder tray menu, replaced by manager::build_tray_menu once
+                // modules are discovered. Kept in sync with it so the toggle is
+                // available even if no modules are ever found.
+                let menu = Menu::with_items(app, &[&open, &autostart_item, &quit])
+                    .expect("Failed to create tray menu");
+
+                #[cfg(not(target_os = "windows"))]
+                let tray_builder = TrayIconBuilder::new()
+                    .icon(
+                        app.default_window_icon()
+                            .expect("Failed to get window icon")
+                            .clone(),
+                    )
+                    .menu(&menu)
+                    .show_menu_on_left_click(true)
+                    .tooltip(profile::tray_tooltip(&cli_args.profile));
+
+                #[cfg(target_os = "windows")]
+                let tray_builder = TrayIconBuilder::new()
+                    .icon(
+                        app.default_window_icon()
+                            .expect("Failed to get window icon")
+                            .clone(),
+                    )
+                    .menu(&menu)
+                    .show_menu_on_left_click(true)
+                    .tooltip(profile::tray_tooltip(&cli_args.profile));
+                let tray = tray_builder.build(app).expect("Failed to create tray");
+
+                init_tray_id(tray.id().clone());
+                app.on_menu_event(move |app, event| {
+                    if event.id().0 == "open" {
+                        trace!("system tray received a open click");
+                        let windows = app.webview_windows();
+                        let window = windows.get("main").expect("Main window not found");
+                        window.show().expect("Failed to show window");
+                        window.set_focus().expect("Failed to focus window");
+                    } else if event.id().0 == "quit" {
+                        trace!("quit clicked!");
+                        let mut state = manager_state
+                            .lock()
+                            .expect("Failed to acquire manager_state lock");
+                        state.stop_modules();
+                        drop(state);
+                        close_datastore(&notify_datastore);
+                        app.exit(0);
+                    } else if event.id().0 == "config_folder" {
+                        let config_path = get_config_path();
+                        let config_dir = config_path.parent().unwrap_or(&config_path);
+                        app.opener()
+                            .reveal_item_in_dir(config_dir)
+                            .expect("Failed to open config folder");
+                    } else if event.id().0 == "log_folder" {
+                        let log_path = logging::get_log_path();
+                        let log_dir = log_path.parent().unwrap_or(&log_path);
+                        app.opener()
+                            .reveal_item_in_dir(log_dir)
+                            .expect("Failed to open log folder");
+                    } else if event.id().0 == manager::SUPPORT_ID {
+                        if let Err(e) = app.opener().open_url(manager::SUPPORT_URL, None::<&str>) {
+                            warn!("Failed to open support page: {}", e);
+                        }
+                    } else if event.id().0 == autostart::MENU_ID {
+                        autostart::handle_menu_click(app);
+                    } else if event.id().0 == manager::NOTIFY_TOGGLE_ID {
+                        let mut state = manager_state
+                            .lock()
+                            .expect("Failed to acquire manager_state lock");
+                        let now_enabled = !state.is_notify_enabled();
+                        if write_notify_enabled(&notify_datastore, now_enabled) {
+                            state.set_notify_enabled(now_enabled);
+                        } else {
+                            error!("Notify toggle aborted: datastore write failed; state unchanged");
+                        }
+                    } else {
+                        // Modules menu clicks
+                        manager::handle_module_menu_click(
+                            &manager_state,
+                            &notify_datastore,
+                            &event.id().0,
+                        );
+                    }
+                });
+                if user_config.autostart.enabled && !user_config.autostart.minimized {
+                    if let Some(window) = app.webview_windows().get("main") {
+                        window.show().expect("Failed to show main window");
+                    }
+                }
+            }
+
+            handle_first_run();
+            listen_for_lockfile();
+
+            // Check for updates in the background
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if updates_disabled_via_env() {
+                    info!("Update check disabled via AW_DISABLE_AUTO_UPDATE");
+                    return;
+                }
+                info!("Checking for updates...");
+                info!(
+                    "Autoupdate configuration: auto_download = {}",
+                    get_config().updates.auto_download
+                );
+                match handle.updater() {
+                    Ok(updater) => match updater.check().await {
+                        Ok(Some(update)) => {
+                            let auto_download = get_config().updates.auto_download;
+                            if auto_download {
+                                info!(
+                                    "Update available: {}. Downloading and installing automatically...",
+                                    update.version
+                                );
+                                let handle2 = handle.clone();
+                                info!("Sending update notification for v{}...", update.version);
+                                match handle2
+                                    .notification()
+                                    .builder()
+                                    .title("ActivityWatch Update")
+                                    .body(format!(
+                                        "Downloading update v{}… You will be asked to restart when it is ready.",
+                                        update.version
+                                    ))
+                                    .show()
+                                {
+                                    Ok(_) => info!("Update notification sent."),
+                                    Err(e) => warn!("Failed to send update notification: {}", e),
+                                }
+                                tauri::async_runtime::spawn(download_and_install_update(
+                                    handle2, update,
+                                ));
+                            } else {
+                                info!(
+                                    "Update available: {}. Prompting user via dialog...",
+                                    update.version
+                                );
+                                let app_handle = handle.clone();
+                                let body = format!(
+                                    "Version {} is available.\n\nDownload and install this update?\n\nRelease notes:\n{}",
+                                    update.version,
+                                    update
+                                        .body
+                                        .as_deref()
+                                        .unwrap_or("No release notes available.")
+                                );
+                                app_handle
+                                    .dialog()
+                                    .message(body)
+                                    .title("Update Available")
+                                    .kind(MessageDialogKind::Info)
+                                    .buttons(MessageDialogButtons::OkCancelCustom(
+                                        "Download".to_string(),
+                                        "Not Now".to_string(),
+                                    ))
+                                    .show(move |approved| {
+                                        if approved {
+                                            info!(
+                                                "User approved download of update v{}. Starting download...",
+                                                update.version
+                                            );
+                                            let handle2 = handle.clone();
+                                            let update2 = update.clone();
+                                            tauri::async_runtime::spawn(
+                                                download_and_install_update(handle2, update2),
+                                            );
+                                        } else {
+                                            info!(
+                                                "User declined download of update v{}.",
+                                                update.version
+                                            );
+                                        }
+                                    });
+                            }
+                        }
+                        Ok(None) => info!("App is up to date."),
+                        Err(e) => warn!("Failed to check for updates: {}", e),
+                    },
+                    Err(e) => warn!("Failed to get updater: {}", e),
+                }
+            });
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = &event {
+                    api.prevent_close();
+                    window.hide().expect("Failed to hide main window");
+                }
+            }
+        })
+        .plugin(tauri_plugin_shell::init())
+        .invoke_handler(tauri::generate_handler![
+            greet,
+            open_external,
+            restart_app,
+            close_update_progress,
+            get_autostart_enabled,
+            set_autostart_enabled
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        already_running_message, build_dashboard_url, default_linux_modules,
+        rejected_launch_message,
+    };
+
+    #[test]
+    fn already_running_message_names_the_version_and_the_executable() {
+        let message = already_running_message("v0.14.0 (rust)", "/home/u/aw-v0.14.0.AppImage");
+        assert!(message.contains("v0.14.0 (rust)"), "{message}");
+        assert!(message.contains("/home/u/aw-v0.14.0.AppImage"), "{message}");
+    }
+
+    #[test]
+    fn second_launch_warning_does_not_claim_the_new_version_is_running() {
+        let message = rejected_launch_message("/home/u/aw-v0.14.0.AppImage");
+        assert!(message.contains("/home/u/aw-v0.14.0.AppImage"));
+        assert!(message.contains("Quit the running instance"));
+        assert!(message.contains("Requested launch: /home/u/aw-v0.14.0.AppImage"));
+        assert!(!message.contains("/home/u/aw-v0.14.0.AppImage is already running"));
+    }
+
+    fn remove_database_after_close(path: &std::path::Path) {
+        // Close acknowledges the final commit before the worker drops its SQLite
+        // connection. Windows will not unlink the file until that handle is gone.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match std::fs::remove_file(path) {
+                Ok(()) => return,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => panic!("failed to remove closed test database: {err}"),
+            }
+        }
+    }
+
+    fn notify_settings_with_live_server(write: bool) {
+        let path = std::env::temp_dir().join(format!(
+            "aw-tauri-notify-settings-{}-{}-{}.db",
+            std::process::id(),
+            write,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path_string = path.to_str().unwrap().to_string();
+        let server = aw_datastore::Datastore::new(path_string, false);
+        server
+            .set_key_value_and_commit(
+                "settings.aw-notify",
+                r#"{"enabled":true,"other":"preserved"}"#,
+            )
+            .unwrap();
+        let settings = server.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = if write {
+                super::write_notify_enabled(&settings, false)
+            } else {
+                super::read_notify_enabled(&settings)
+            };
+            let _ = tx.send(result);
+        });
+        assert!(rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("notification settings blocked behind the server datastore"));
+        worker.join().unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&server.get_key_value("settings.aw-notify").unwrap()).unwrap();
+        assert_eq!(value["enabled"], !write);
+        assert_eq!(value["other"], "preserved");
+        if write {
+            let reader =
+                aw_datastore::Datastore::open_reader(path.to_str().unwrap().to_string()).unwrap();
+            let durable: serde_json::Value =
+                serde_json::from_str(&reader.get_key_value("settings.aw-notify").unwrap()).unwrap();
+            assert_eq!(
+                durable, value,
+                "toggle must commit before reporting success"
+            );
+            reader.close();
+        }
+        // A settings helper must not close the shared server worker.
+        assert!(server.get_buckets().is_ok());
+        server.close();
+        remove_database_after_close(&path);
+    }
+
+    #[test]
+    fn supporter_setting_reads_only_boolean_true() {
+        let path = std::env::temp_dir().join(format!(
+            "aw-tauri-supporter-setting-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path_string = path.to_str().unwrap().to_string();
+        let server = aw_datastore::Datastore::new(path_string, false);
+
+        // Missing key: the web UI skips writing while it is false, so unset must
+        // mean "not a supporter" — the tray keeps its support item.
+        let settings = server.clone();
+        let missing = super::read_supporter(&settings);
+        assert!(!missing, "an unset supporter key is not a supporter");
+
+        // The web UI stores a bare boolean, not an object.
+        server
+            .set_key_value_and_commit("settings.supporter", "true")
+            .unwrap();
+        let settings = server.clone();
+        assert!(super::read_supporter(&settings));
+
+        // Anything else keeps the item visible: no string matching, no coercion.
+        for value in [r#""true""#, "1", r#"{"supporter":true}"#] {
+            server
+                .set_key_value_and_commit("settings.supporter", value)
+                .unwrap();
+            let settings = server.clone();
+            assert!(
+                !super::read_supporter(&settings),
+                "{value} must not count as a supporter flag"
+            );
+        }
+
+        // A settings helper must not close the shared server worker.
+        assert!(server.get_buckets().is_ok());
+        server.close();
+        remove_database_after_close(&path);
+    }
+
+    #[test]
+    fn notify_settings_shutdown_is_bounded_under_write_contention() {
+        let path = std::env::temp_dir().join(format!(
+            "aw-tauri-notify-shutdown-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let writer = aw_datastore::Datastore::new(path.to_str().unwrap().to_string(), false);
+        writer
+            .set_key_value("test", "holds the write lock")
+            .unwrap();
+        let blocked = aw_datastore::Datastore::new(path.to_str().unwrap().to_string(), false);
+        let blocked_probe = blocked.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let closer = std::thread::spawn(move || {
+            let _ = tx.send(super::close_datastore(&blocked));
+        });
+        assert!(!rx
+            .recv_timeout(std::time::Duration::from_secs(8))
+            .expect("shutdown must return even when the worker cannot acquire its writer"));
+        writer.close();
+        closer.join().unwrap();
+        // The bounded caller can return before its detached close thread runs.
+        // Wait for that close to reach the worker after releasing the writer.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while blocked_probe.get_key_value("test").is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "datastore must eventually reject requests after close"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        remove_database_after_close(&path);
+    }
+
+    #[test]
+    fn notify_settings_invalid_values_stay_disabled() {
+        let datastore = aw_datastore::Datastore::new_in_memory(false);
+        assert!(!super::read_notify_enabled(&datastore));
+        for value in [
+            "invalid json",
+            "{}",
+            r#"{"enabled":"true"}"#,
+            r#"{"enabled":false}"#,
+        ] {
+            datastore
+                .set_key_value("settings.aw-notify", value)
+                .unwrap();
+            assert!(!super::read_notify_enabled(&datastore));
+        }
+        datastore.close();
+    }
+
+    #[test]
+    fn notify_settings_read_with_live_server() {
+        notify_settings_with_live_server(false);
+    }
+
+    #[test]
+    fn notify_settings_write_with_live_server() {
+        notify_settings_with_live_server(true);
+    }
+
+    #[test]
+    fn notify_toggle_preserves_pending_settings_api_write() {
+        let datastore = aw_datastore::Datastore::new_in_memory(false);
+        datastore
+            .set_key_value_and_commit("settings.aw-notify", r#"{"enabled":true,"interval":60}"#)
+            .unwrap();
+        // The settings endpoint writes through the same worker without committing.
+        datastore
+            .set_key_value(
+                "settings.aw-notify",
+                r#"{"enabled":true,"interval":120,"sound":"quiet"}"#,
+            )
+            .unwrap();
+        assert!(super::write_notify_enabled(&datastore, false));
+        let value: serde_json::Value =
+            serde_json::from_str(&datastore.get_key_value("settings.aw-notify").unwrap()).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"enabled": false, "interval": 120, "sound": "quiet"})
+        );
+        datastore.close();
+    }
+
+    #[test]
+    fn notify_toggle_replaces_malformed_settings_with_an_object() {
+        let datastore = aw_datastore::Datastore::new_in_memory(false);
+        for stored in [None, Some("invalid json"), Some("[1,2]")] {
+            if let Some(stored) = stored {
+                datastore
+                    .set_key_value("settings.aw-notify", stored)
+                    .unwrap();
+            }
+            assert!(super::write_notify_enabled(&datastore, true));
+            assert!(super::read_notify_enabled(&datastore));
+            let value: serde_json::Value =
+                serde_json::from_str(&datastore.get_key_value("settings.aw-notify").unwrap())
+                    .unwrap();
+            assert_eq!(value, serde_json::json!({"enabled": true}));
+        }
+        datastore.close();
+    }
+
+    #[test]
+    fn toml_escape_roundtrips_all_control_characters() {
+        let original: String = (0u8..=0x1f)
+            .chain(std::iter::once(0x7f))
+            .map(char::from)
+            .collect();
+        let source = format!("value = \"{}\"", super::toml_escape(&original));
+        let parsed: toml::Value = toml::from_str(&source).expect("escaped controls must parse");
+        assert_eq!(parsed["value"].as_str(), Some(original.as_str()));
+    }
+
+    #[test]
+    fn default_linux_modules_prefers_awatcher_when_installed() {
+        assert_eq!(default_linux_modules(true, false), vec!["aw-awatcher"]);
+        assert_eq!(default_linux_modules(true, true), vec!["aw-awatcher"]);
+    }
+
+    #[test]
+    fn default_linux_modules_falls_back_without_awatcher() {
+        // X11 without aw-awatcher keeps the Python watchers
+        assert_eq!(
+            default_linux_modules(false, false),
+            vec!["aw-watcher-afk", "aw-watcher-window"]
+        );
+        // Wayland has no working Python window watcher, so stay on aw-awatcher
+        assert_eq!(default_linux_modules(false, true), vec!["aw-awatcher"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn module_available_matches_manager_discovery() {
+        use super::module_available;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "aw-tauri-test-module-available-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write_module = |path: &std::path::Path, mode: u32| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        write_module(&dir.join("aw-test-flat-xyz"), 0o755);
+        write_module(
+            &dir.join("aw-test-dir-xyz").join("aw-test-nested-xyz"),
+            0o755,
+        );
+        write_module(&dir.join("aw-test-noexec-xyz"), 0o644);
+
+        let paths = std::slice::from_ref(&dir);
+        assert!(module_available("aw-test-flat-xyz", paths));
+        // modules in aw-* subdirectories are found, like the manager does
+        assert!(module_available("aw-test-nested-xyz", paths));
+        assert!(!module_available("aw-test-noexec-xyz", paths));
+        assert!(!module_available("aw-test-missing-xyz", paths));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_dashboard_url_omits_token_when_auth_disabled() {
+        assert_eq!(
+            build_dashboard_url(5600, None).as_str(),
+            "http://localhost:5600/"
+        );
+    }
+
+    #[test]
+    fn build_dashboard_url_ignores_empty_api_keys() {
+        assert_eq!(
+            build_dashboard_url(5600, Some("")).as_str(),
+            "http://localhost:5600/"
+        );
+    }
+
+    #[test]
+    fn build_dashboard_url_appends_encoded_token() {
+        assert_eq!(
+            build_dashboard_url(5600, Some("secret+ /?=&")).as_str(),
+            "http://localhost:5600/?token=secret%2B+%2F%3F%3D%26"
+        );
+    }
+
+    #[test]
+    fn test_user_config_parsing() {
+        use super::UserConfig;
+
+        let toml_str = r#"
+            port = 5600
+            discovery_paths = []
+            [autostart]
+            enabled = true
+            minimized = false
+            modules = []
+            [updates]
+            auto_download = true
+        "#;
+        let config: UserConfig = toml::from_str(toml_str).unwrap();
+        assert!(config.updates.auto_download);
+    }
+}
+
+#[cfg(test)]
+mod legacy_import_tests {
+    use super::{legacy_import_if_needed, legacy_import_mode};
+
+    #[test]
+    fn legacy_import_mode_rules() {
+        // Fresh default-profile database: normal first-start import.
+        assert_eq!(
+            legacy_import_mode("default", false, false, false),
+            Some(false)
+        );
+        // Database migrated from v0.14.0's Roaming location: forced, once.
+        assert_eq!(legacy_import_mode("default", false, true, true), Some(true));
+        // Existing database, nothing migrated: no import (restarts).
+        assert_eq!(legacy_import_mode("default", false, true, false), None);
+        // Never for named profiles or testing mode, migrated or not.
+        for (db_exists, migrated) in [(false, false), (true, true)] {
+            assert_eq!(
+                legacy_import_mode("research", false, db_exists, migrated),
+                None
+            );
+            assert_eq!(
+                legacy_import_mode("testing", false, db_exists, migrated),
+                None
+            );
+            assert_eq!(
+                legacy_import_mode("default", true, db_exists, migrated),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_import_skips_named_profiles_and_testing() {
+        let dir = std::env::temp_dir().join(format!("aw-tauri-legacy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("sqlite.db");
+        let db = db.to_str().unwrap();
+        legacy_import_if_needed(db, "research", false);
+        legacy_import_if_needed(db, "default", true);
+        assert!(
+            !std::path::Path::new(db).exists(),
+            "must not create (and so import into) a non-default profile's DB"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

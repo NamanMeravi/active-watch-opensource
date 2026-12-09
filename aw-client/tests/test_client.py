@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+import logging
+import time
+import warnings
+from random import random
+from datetime import datetime, timedelta, timezone
+from requests.exceptions import HTTPError
+from requests.exceptions import ConnectionError as RequestsConnectionError
+
+import pytest
+
+from aw_core.models import Event
+from aw_client import ActivityWatchClient
+from aw_client import client as client_module
+
+
+def create_unique_event():
+    return Event(
+        timestamp=datetime.now(timezone.utc),
+        duration=timedelta(),
+        data={"label": str(random())},
+    )
+
+
+def test_full():
+    now = datetime.now(timezone.utc)
+
+    client_name = "aw-test-client"
+    bucket_name = "test-bucket"
+    bucket_etype = "test"
+
+    # Test context manager
+    with ActivityWatchClient(client_name, testing=True) as client:
+        time.sleep(1)
+
+        # Check that client name is set correctly
+        assert client.client_name == client_name
+
+        # Delete bucket before creating it, and handle error if it doesn't already exist
+        try:
+            client.delete_bucket(bucket_name)
+        except HTTPError:
+            pass
+
+        # Create bucket
+        client.create_bucket(bucket_name, bucket_etype)
+
+        # Check bucket
+        buckets = client.get_buckets()
+        assert bucket_name in buckets
+        assert bucket_name == buckets[bucket_name]["id"]
+        assert bucket_etype == buckets[bucket_name]["type"]
+
+        # Insert events
+        e1 = create_unique_event()
+        e2 = create_unique_event()
+        e3 = create_unique_event()
+        events = [e1, e2, e3]
+        client.insert_events(bucket_name, events)
+
+        # Get events
+        fetched_events = client.get_events(bucket_name, limit=len(events))
+
+        # Assert events
+        # Compare as sets: events created in the same millisecond share a
+        # timestamp, so the server's tie order is unspecified.
+        def key(e):
+            return (e.timestamp, e.duration, e.data["label"])
+
+        assert sorted(map(key, fetched_events)) == sorted(map(key, events))
+
+        # Check eventcount
+        eventcount = client.get_eventcount(bucket_name)
+        assert eventcount == len(events)
+
+        result = client.query(
+            f'RETURN = query_bucket("{bucket_name}");',
+            timeperiods=[(now - timedelta(hours=1), now + timedelta(hours=1))],
+        )
+        assert len(result) == 1
+        assert len(result[0]) == 3
+
+        # Get single event
+        e = client.get_event(bucket_name, fetched_events[1].id)
+        assert e.id == fetched_events[1].id
+
+        # Delete single event
+        client.delete_event(bucket_name, fetched_events[1].id)
+        assert client.get_event(bucket_name, fetched_events[1].id) is None
+
+        # Test exception raising
+        with pytest.raises(ValueError):
+            # timeperiod end time does not have a timezone set
+            result = client.query(
+                f'RETURN = query_bucket("{bucket_name}");',
+                timeperiods=[(now - timedelta(hours=1), datetime.now())],
+            )
+
+        # Create and delete an event: check that it no longer exists
+        e_del = create_unique_event()
+        client.insert_event(bucket_name, e_del)
+        fetched_events = client.get_events(bucket_name)
+        assert (e_del.timestamp, e_del.duration, e_del.data) in [
+            (e.timestamp, e.duration, e.data) for e in fetched_events
+        ]
+
+        e_del_fetched = [e for e in fetched_events if e.data == e_del.data][0]
+        client.delete_event(bucket_name, e_del_fetched.id)
+        fetched_events = client.get_events(bucket_name)
+        assert (e_del.timestamp, e_del.duration, e_del.data) not in [
+            (e.timestamp, e.duration, e.data) for e in fetched_events
+        ]
+
+        # Delete bucket
+        client.delete_bucket(bucket_name)
+
+
+def test_queued_usage_warns_once_before_connect():
+    client = ActivityWatchClient(f"aw-test-client-{random()}", testing=True)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        client.create_bucket("test-bucket", "test", queued=True)
+        client.heartbeat(
+            "test-bucket",
+            create_unique_event(),
+            pulsetime=1,
+            queued=True,
+        )
+
+    queue_warnings = [
+        warning
+        for warning in caught
+        if "connect()" in str(warning.message) or "with client:" in str(warning.message)
+    ]
+    assert len(queue_warnings) == 1
+
+
+def _event(seconds: int, data: dict) -> Event:
+    return Event(
+        timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc)
+        + timedelta(seconds=seconds),
+        data=data,
+    )
+
+
+def _client_with_flaky_queue(results):
+    """Client whose queue write returns the given results in order, recording calls."""
+    client = ActivityWatchClient(f"aw-test-client-{random()}", testing=True)
+    client._warned_queue_before_connect = True
+    sent = []
+
+    def add_request(endpoint, data):
+        ok = results.pop(0)
+        if ok:
+            sent.append(data)
+        return ok
+
+    client.request_queue.add_request = add_request  # type: ignore
+    return client, sent
+
+
+def test_queued_heartbeat_keeps_merged_interval_when_queue_write_fails():
+    client, sent = _client_with_flaky_queue([False, True])
+    for t in (0, 1, 2):
+        client.heartbeat(
+            "b", _event(t, {"a": 1}), pulsetime=10, queued=True, commit_interval=0.5
+        )
+
+    # The failed commit at t=1 is not lost: the retry at t=2 covers it.
+    assert len(sent) == 1
+    assert sent[0]["timestamp"].startswith("2026-01-01T00:00:00")
+    assert sent[0]["duration"] == 2
+
+
+def test_queued_heartbeat_keeps_unmerged_events_when_queue_write_fails():
+    client, sent = _client_with_flaky_queue([False, True, True])
+    client.heartbeat("b", _event(0, {"a": 1}), pulsetime=10, queued=True)
+    client.heartbeat("b", _event(1, {"a": 2}), pulsetime=10, queued=True)
+    client.heartbeat("b", _event(2, {"a": 3}), pulsetime=10, queued=True)
+
+    # Neither the event whose write failed nor the one that arrived with it is
+    # lost, and the retried event is queued first.
+    assert [d["data"] for d in sent] == [{"a": 1}, {"a": 2}]
+
+
+def test_queued_heartbeat_retries_unqueued_events_before_newer_ones():
+    client, sent = _client_with_flaky_queue([False, False, True, True, True])
+    for t, a in enumerate((1, 2, 3, 4)):
+        client.heartbeat("b", _event(t, {"a": a}), pulsetime=10, queued=True)
+
+    assert [d["data"] for d in sent] == [{"a": 1}, {"a": 2}, {"a": 3}]
+
+
+def test_unqueued_heartbeats_are_bounded(monkeypatch, caplog):
+    monkeypatch.setattr(client_module, "_MAX_UNQUEUED_HEARTBEATS", 2)
+    client, sent = _client_with_flaky_queue([False] * 4 + [True] * 3)
+    with caplog.at_level(logging.WARNING):
+        for t in range(6):
+            client.heartbeat("b", _event(t, {"a": t}), pulsetime=10, queued=True)
+
+    # Only the newest unqueued heartbeats are kept; the oldest ones are dropped.
+    assert [d["data"] for d in sent] == [{"a": 2}, {"a": 3}, {"a": 4}]
+    # The first eviction warns once, and the drop count is reported on recovery.
+    assert sum("buffer for b is full" in m for m in caplog.messages) == 1
+    assert (
+        "Dropped 2 heartbeats for b while the queue was unwritable" in caplog.messages
+    )
+
+
+class FakeClock:
+    """Stands in for time.monotonic/sleep so wait_for_start tests run instantly."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def _client_with_server_starting_at(monkeypatch, start_at):
+    clock = FakeClock()
+    monkeypatch.setattr(client_module, "monotonic", clock.monotonic)
+    monkeypatch.setattr(client_module, "sleep", clock.sleep)
+
+    client = ActivityWatchClient("aw-test-client", testing=True)
+    attempts = []
+
+    def fake_get_info():
+        attempts.append(clock.now)
+        if clock.now < start_at:
+            raise RequestsConnectionError("server not up yet")
+        return {"hostname": "test-host"}
+
+    monkeypatch.setattr(client, "get_info", fake_get_info)
+    return client, clock, attempts
+
+
+@pytest.mark.parametrize("start_at", [5, 7, 9])
+def test_wait_for_start_connects_when_server_starts_within_timeout(
+    monkeypatch, start_at
+):
+    # Regression test for #132: the old backoff slept past the deadline and
+    # gave up without a final attempt, so servers starting at ~6.3-10s failed.
+    client, clock, _ = _client_with_server_starting_at(monkeypatch, start_at)
+    client.wait_for_start(timeout=10)
+    assert start_at <= clock.now < start_at + 1
+
+
+def test_wait_for_start_raises_at_timeout(monkeypatch):
+    client, clock, attempts = _client_with_server_starting_at(monkeypatch, 11)
+    with pytest.raises(Exception, match="did not start in time"):
+        client.wait_for_start(timeout=10)
+    # Never sleeps past the deadline, and makes a final attempt right at it
+    assert clock.now == pytest.approx(10)
+    assert attempts[-1] == pytest.approx(10)

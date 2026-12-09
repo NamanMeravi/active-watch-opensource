@@ -1,0 +1,23 @@
+[tool.poetry]
+name = "aw-watcher-meeting"
+version = "0.1.0"
+description = "Detects time in meetings (Zoom, Teams, Webex, Google Meet) for ActivityWatch on Windows"
+license = "MPL-2.0"
+packages = [{ include = "aw_watcher_meeting" }]
+
+[tool.poetry.scripts]
+aw-watcher-meeting = "aw_watcher_meeting:main"
+
+[tool.poetry.dependencies]
+python = "^3.8"
+aw-client = "^0.5.14"
+psutil = "^6.1"
+comtypes = "^1.4"
+aw-agent = { path = "../aw-agent", develop = true }
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^8.3"
+
+[build-system]
+requires = ["poetry-core>=1.0.0"]
+build-backend = "poetry.core.masonry.api"

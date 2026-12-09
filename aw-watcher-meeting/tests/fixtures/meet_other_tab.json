@@ -1,0 +1,16 @@
+{
+ "capture": [
+  {
+   "pid": 30,
+   "apps": [
+    "meet",
+    "zoom-web",
+    "teams-web"
+   ]
+  }
+ ],
+ "render": [],
+ "windows": [],
+ "tabs": [],
+ "media": []
+}

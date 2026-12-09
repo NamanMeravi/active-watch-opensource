@@ -1,0 +1,22 @@
+[tool.poetry]
+name = "aw-watcher-vpn"
+version = "0.1.0"
+description = "Detects VPN connections (product, full/split tunnel) on Windows for ActivityWatch"
+license = "MPL-2.0"
+packages = [{ include = "aw_watcher_vpn" }]
+
+[tool.poetry.scripts]
+aw-watcher-vpn = "aw_watcher_vpn:main"
+
+[tool.poetry.dependencies]
+python = "^3.8"
+aw-client = "^0.5.14"
+psutil = "^6.1"
+aw-agent = { path = "../aw-agent", develop = true }
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^8.3"
+
+[build-system]
+requires = ["poetry-core>=1.0.0"]
+build-backend = "poetry.core.masonry.api"

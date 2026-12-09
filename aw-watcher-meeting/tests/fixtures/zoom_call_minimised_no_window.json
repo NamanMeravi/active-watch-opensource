@@ -1,0 +1,21 @@
+{
+ "capture": [
+  {
+   "pid": 10,
+   "apps": [
+    "zoom"
+   ]
+  }
+ ],
+ "render": [],
+ "windows": [],
+ "tabs": [],
+ "media": [
+  {
+   "pid": 10,
+   "apps": [
+    "zoom"
+   ]
+  }
+ ]
+}
